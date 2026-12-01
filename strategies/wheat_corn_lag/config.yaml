@@ -10,6 +10,9 @@ bar_minutes: 15
 # corn's exact switches) may hide a roll: the series is cut there and stitched everywhere else. See strategy.py.
 roll_business_days_before_fnd: 10
 roll_business_days_after_fnd: 3
+# Rolls already seen in the live files (session-open gaps): only these sessions are cut, not their whole window.
+# Dec-26 -> Mar-27: wheat +15.5 c at the 2026-11-18 open, corn +13.75 c at the 2026-11-19 open.
+confirmed_roll_sessions: [2026-11-18, 2026-11-19]
 
 split:
   development_start: 2020-01-23 00:00:00
