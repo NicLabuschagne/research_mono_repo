@@ -72,6 +72,8 @@ def fmt(value, pattern: str) -> str:
 def signal_text(card: SignalCard) -> str:
     if card.signal in ("LONG", "SHORT"):                  # fired: a filled cell, so it stands out on the grid
         return f"[b white on {GREEN if card.signal == 'LONG' else RED}] {card.signal} [/]"
+    if card.signal.startswith("holding"):                  # in a position, no new signal: coloured text, no fill
+        return f"[b {GREEN if 'LONG' in card.signal else RED}]{card.signal}[/]"
     return f"[{MUTED if card.signal == 'flat' else AMBER}]{card.signal}[/]"
 
 

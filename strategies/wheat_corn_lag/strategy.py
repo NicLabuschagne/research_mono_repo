@@ -33,7 +33,7 @@ Rolls and sessions (the second thing to check)
   a target, while windows can still run across days (about 72% of session boundaries are kept).
   A CBOT session (19:00 -> 13:20 CT) always falls inside one UTC date here, so session = UTC date.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -137,6 +137,7 @@ class Config:
     anchored_grid: dict[str, list]     # walk-forward grid for anchored_rule
     validation: ValidationConfig
     gates: GateConfig
+    confirmed_roll_sessions: list = field(default_factory=list)   # seen in the live data: replaces that roll's window
 
 
 def load(path: Path = STRATEGY_DIR / "config.yaml") -> Config:
@@ -216,6 +217,14 @@ def possible_roll_sessions(sessions: pd.DatetimeIndex, cfg: Config) -> pd.Dateti
         following = sessions.searchsorted(last_on_old.normalize(), side="right")
         if following < len(sessions):
             flagged.add(sessions[following])
+    # a roll already seen in the data: cut only at the confirmed sessions, not the whole calendar window around them
+    confirmed = pd.DatetimeIndex(pd.to_datetime(cfg.confirmed_roll_sessions)).tz_localize("UTC")
+    for fnd in wheat_first_notice_days(sessions[0].year, sessions[-1].year + 1):
+        window_start = fnd - pd.offsets.BDay(cfg.roll_business_days_before_fnd)
+        window_end = fnd + pd.offsets.BDay(cfg.roll_business_days_after_fnd)
+        seen = confirmed[(confirmed >= window_start) & (confirmed <= window_end)]
+        if len(seen):
+            flagged = {s for s in flagged if not window_start <= s <= window_end} | set(seen)
     return pd.DatetimeIndex(sorted(flagged))
 
 

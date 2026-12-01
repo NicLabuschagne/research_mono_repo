@@ -41,19 +41,31 @@ def gap_histories() -> dict:
     return {"fast": fast, "slow": slow}
 
 
+def holding_word(sides: list[str], no_signal_word: str) -> str:
+    """With no new signal, an open position wins the headline: "holding LONG", "holding SHORT x2"."""
+    if not sides:
+        return no_signal_word
+    words = []
+    for side in ["long", "short"]:
+        count = sides.count(side)
+        if count:
+            words.append(side.upper() + (f" x{count}" if count > 1 else ""))
+    return "holding " + " + ".join(words)
+
+
 def anchored_signal_word(a: dict) -> str:
-    if not a["tradable"] or a["z"] is None:
-        return "not tradable"
-    if abs(a["z"]) >= a["entry_z"]:
+    if a["tradable"] and a["z"] is not None and abs(a["z"]) >= a["entry_z"]:
         return "LONG" if a["z"] > 0 else "SHORT"                # z + = wheat cheap -> long
-    return "flat"
+    no_signal = "flat" if a["tradable"] and a["z"] is not None else "not tradable"
+    return holding_word([p["side"] for p in a["positions"]], no_signal)
 
 
 def locked_signal_word(locked: dict) -> str:
     s = locked["signal_s"]
-    if s is None:
-        return "not tradable"
-    return "LONG" if s >= locked["long_above"] else "SHORT" if s <= locked["short_below"] else "flat"
+    if s is not None and (s >= locked["long_above"] or s <= locked["short_below"]):
+        return "LONG" if s >= locked["long_above"] else "SHORT"
+    open_sides = [r["side"] for r in locked["history"] if r["exit_reason"] == "open"]
+    return holding_word(open_sides, "flat" if s is not None else "not tradable")
 
 
 def wheat_cards(state: dict | None = None, histories: dict | None = None) -> list[SignalCard]:
