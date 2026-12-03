@@ -9,10 +9,11 @@ Terminal PREVIEW: every strategy's signal cards on one screen, grouped two ways.
   Strategies [2]  one panel per strategy: the same cards plus that strategy's own lines (positions, forward results)
   History [3]     each strategy's trades          Tear sheet [4]  forward vs expectation + equity
   My log [5]      what I would do (shared with the old wheat dashboard's log)
+  Notes [7]       each strategy's notes file (markdown, re-read on refresh)
   Charts [6]      pick a chart, Enter opens it in the browser (candles + every anchored ledger entry / exit)
 
 It fetches fresh data from LSE and re-reads everything every POLL_MINUTES. The only write is "l" (my log).
-Keys: r refresh · l log my action · t equity chart · 1-6 tabs · q quit
+Keys: r refresh · l log my action · t equity chart · 1-7 tabs · q quit
 """
 from collections import defaultdict
 
@@ -20,7 +21,7 @@ import pandas as pd
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
-from textual.widgets import DataTable, Footer, OptionList, Sparkline, Static, TabbedContent, TabPane
+from textual.widgets import DataTable, Footer, Markdown, OptionList, Sparkline, Static, TabbedContent, TabPane
 
 from core_quant.terminal.cards import SignalCard
 from strategies.wheat_corn_lag.live import engine
@@ -52,6 +53,13 @@ def chart_producers() -> dict:
     """Charts tab: name -> function that writes an HTML chart and returns its path. Add a chart here."""
     from strategies.wheat_corn_lag.live.charts import wheat_trades_chart
     return {"Wheat 15m · anchored trades": wheat_trades_chart}
+
+
+def notes_text() -> str:
+    """Notes tab: each strategy's notes file, one after another. Add a file here."""
+    from strategies.wheat_corn_lag.live.engine import STRATEGY_DIR
+    files = [STRATEGY_DIR / "live" / "notes.md"]
+    return "\n\n---\n\n".join(f.read_text(encoding="utf-8") for f in files if f.exists()) or "no notes yet"
 
 
 def journal():
@@ -123,7 +131,7 @@ class Terminal(App):
                 Binding("t", "open_chart", "equity chart"), Binding("1", "tab('markets')", "markets"),
                 Binding("2", "tab('strategies')", "strategies"), Binding("3", "tab('history')", "history"),
                 Binding("4", "tab('tearsheet')", "tear sheet"), Binding("5", "tab('mylog')", "my log"),
-                Binding("6", "tab('charts')", "charts"),
+                Binding("6", "tab('charts')", "charts"), Binding("7", "tab('notes')", "notes"),
                 Binding("q", "quit", "quit")]
 
     def __init__(self):
@@ -147,6 +155,9 @@ class Terminal(App):
                 yield DataTable(id="mylog_table", zebra_stripes=True, cursor_type="none")
             with TabPane("Charts [6]", id="charts"):
                 yield OptionList(*chart_producers(), id="chart_list")
+            with TabPane("Notes [7]", id="notes"):
+                with VerticalScroll():
+                    yield Markdown(notes_text(), id="notes_md")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -183,6 +194,7 @@ class Terminal(App):
 
     async def show(self, cards: list[SignalCard], errors: list[str], details: list | None = None) -> None:
         await self.show_details(details or [])
+        await self.query_one("#notes_md", Markdown).update(notes_text())
         self.show_log()
         now = pd.Timestamp.now(tz="UTC")
         problems = f"   [{RED}]{' · '.join(errors)}[/]" if errors else ""

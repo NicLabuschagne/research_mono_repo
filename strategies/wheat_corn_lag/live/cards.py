@@ -25,6 +25,16 @@ from strategies.wheat_corn_lag.live.engine import ACTIONS_FILE, CONTEXT_BARS, ST
 from strategies.wheat_corn_lag.strategy import load
 
 ANCHORED, LOCKED = "Wheat-corn anchored", "Wheat-corn locked K20"
+WORKING = "Wheat-corn anchored · working (shadow)"
+
+
+def working_word(a: dict) -> str:
+    """The shadow working rule now: lots it holds and what it says at the last close."""
+    open_ = [r for r in a.get("working", {}).get("positions", []) if r["status"] == "open"]
+    if not open_:
+        return "flat"
+    return " · ".join(f"{r['side']} {r['lots_now']} lot{'s' if r['lots_now'] != 1 else ''}"
+                      + (f" -> {r['action_now'].upper()} at next open" if r["action_now"] else "") for r in open_)
 
 
 def gap_histories() -> dict:
@@ -76,7 +86,7 @@ def wheat_cards(state: dict | None = None, histories: dict | None = None) -> lis
         "Wheat", ANCHORED, "fast", a["wheat"], a["fair_value"], a["gap_c"], TICK_CENTS,
         gap_context(histories["fast"], CONTEXT_BARS), anchored_signal_word(a), as_of, instrument="ZW front",
         note=f"z {a['z']:+.2f}" if a["z"] is not None else "z - (roll window / warm-up)",
-        extra={"open positions": len(a["positions"]),
+        extra={"open positions": len(a["positions"]), "working (shadow)": working_word(a),
                "forward": f"{perf['trades']} closed, net {perf.get('net_per_trade_c', float('nan')):+.2f} c a trade "
                           f"(expected {a['expected']['net_per_trade_c']:+.2f})"})
     slow_gap = locked["gap_c"]
@@ -102,9 +112,9 @@ def wheat_details(state: dict | None = None) -> list[StrategyDetail]:
     perf, expected = a["performance"], a["expected"]
     anchored = StrategyDetail(
         ANCHORED,
-        ["entry (UTC)", "side", "entry #", "z", "ctx", "price", "exit (UTC)", "exit", "net c", "MFE c", "MAE c", "slow"],
+        ["entry (UTC)", "side", "entry #", "z", "ctx", "price", "exit (UTC)", "exit", "net c", "MFE c", "MAE c", "pos MAE c", "slow"],
         [[r["entry_time"][:16], r["side"], r["entry_number"], r["z_at_signal"], r.get("ctx"), r["entry_price"],
-          r["exit_time"][:16], r["exit_reason"], r["net_c"], r.get("mfe_c"), r.get("mae_c"),
+          r["exit_time"][:16], r["exit_reason"], r["net_c"], r.get("mfe_c"), r.get("mae_c"), r.get("position_mae_c"),
           "agree" if r["slow_agrees"] else "disagree"] for r in a["history"]],
         [("closed trades", perf["trades"], "-"), ("trades a week", perf["per_week"], expected["per_week"]),
          ("net per trade c", perf.get("net_per_trade_c"), expected["net_per_trade_c"]),
@@ -123,7 +133,22 @@ def wheat_details(state: dict | None = None) -> list[StrategyDetail]:
         [("closed trades", locked["trades"], "-"), ("open", locked["open"], "-"),
          ("net per trade c", locked["net_per_trade_c"], "-"), ("net total c", locked["net_c_total"], "-")],
         list(np.cumsum([r["net_c"] for r in closed])))
-    return [anchored, locked_detail]
+    rows = a.get("working", {}).get("positions", [])
+    closed_rows = sorted((r for r in rows if r["status"] == "closed"), key=lambda r: r["start"])
+    worst = lambda key: min((r[key] for r in closed_rows), default=None)
+    working = StrategyDetail(
+        WORKING,
+        ["start (UTC)", "side", "entries", "status", "held net c", "worked net c", "held MAE c", "worked MAE c", "fills", "now"],
+        [[r["start"][:16], r["side"], r["entries"], r["status"], r["hold_net_c"], r["work_net_c"], r["hold_mae_c"],
+          r["work_mae_c"], r["trips"], (f"{r['lots_now']} lots" + (f", {r['action_now']}" if r["action_now"] else "")) if r["status"] == "open" else ""]
+         for r in rows],
+        [("rule", a.get("working", {}).get("rule", "-"), "-"), ("closed positions", len(closed_rows), "-"),
+         ("held net total c", sum(r["hold_net_c"] for r in closed_rows), "-"),
+         ("worked net total c", sum(r["work_net_c"] for r in closed_rows), "-"),
+         ("held worst MAE c", worst("hold_mae_c"), "-"), ("worked worst MAE c", worst("work_mae_c"), "-"),
+         ("Sharpe, development", 1.71, "held 1.56")],
+        list(np.cumsum([r["work_net_c"] for r in closed_rows])))
+    return [anchored, locked_detail, working]
 
 
 # ---- my log: the same file and record as the old dashboard's "l" key, so both screens share one log

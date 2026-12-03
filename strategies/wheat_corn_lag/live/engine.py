@@ -31,12 +31,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from core_quant.terminal.cards import excursions_c, gap_context
+from core_quant.terminal.cards import context_path, excursions_c, gap_context, position_excursions
 from strategies.wheat_corn_lag.anchored_rule import (anchored_book, anchored_gap, anchored_signal,
                                                      make_anchored_evaluator, slow_signal)
 from strategies.wheat_corn_lag.features import BARS_PER_SESSION
 from strategies.wheat_corn_lag.forward import LEGS, fetch
 from strategies.wheat_corn_lag.kalman_rule import TICK_CENTS, cents_row, kalman_signal, make_kalman_evaluator
+from strategies.wheat_corn_lag.live.working import SHADOW, SHADOW_NAME, work
 from strategies.wheat_corn_lag.strategy import STRATEGY_DIR, load, wheat_first_notice_days
 
 LIVE_DIR = STRATEGY_DIR / "runs" / "live"
@@ -106,6 +107,13 @@ def anchored_state(cfg, bars, features) -> dict:
     history = trades[trades["exit_time"] >= FORWARD_START].sort_values("entry_time", ascending=False)
     gap_c = pd.Series(price - fair, index=bars.index)     # the card's fast gap, signed cents
     high, low = bars["W_high"].values, bars["W_low"].values
+    # whole-position heat: overlapping same-side entries summed (1 contract each), shown on every entry of the position
+    stacks = position_excursions(trades["entry_bar"].values, trades["exit_bar"].values, trades["side"].values,
+                                    trades["entry_price"].values, high, low)
+    trades["position_mae_c"] = stacks["mae_c"].values[stacks.attrs["position_of"]]
+    history = history.assign(position_mae_c=trades.loc[history.index, "position_mae_c"])
+    trades["position"] = stacks.attrs["position_of"]
+    working = working_shadow(trades, bars, gap_c, cost)
     at_signal, excursion = {}, {}
     for t in history.itertuples():
         # the decision bar is the one BEFORE the entry bar (the entry fills at the entry bar's open)
@@ -118,7 +126,8 @@ def anchored_state(cfg, bars, features) -> dict:
                      "exit_price": float(t.entry_price + t.side * t.move_c) if t.status == "closed" else None,
                      "net_c": float(t.net_c), "slow_agrees": not bool(t.disagree),
                      "ctx": at_signal[t.Index][0], "gap_c": round(at_signal[t.Index][1], 2),
-                     "mfe_c": excursion[t.Index][0], "mae_c": excursion[t.Index][1]} for t in history.itertuples()]
+                     "mfe_c": excursion[t.Index][0], "mae_c": excursion[t.Index][1],
+                     "position_mae_c": float(t.position_mae_c)} for t in history.itertuples()]
 
     fnds = wheat_first_notice_days(bars.index[-1].year, bars.index[-1].year + 1)
     next_fnd = fnds[fnds >= bars.index[-1].normalize()][0]
@@ -130,7 +139,29 @@ def anchored_state(cfg, bars, features) -> dict:
             "slow_agrees": bool(np.sign(slow_now) == np.sign(z.iloc[-1])) if pd.notna(slow_now) and pd.notna(z.iloc[-1]) else None,
             "next_roll_window_from": str((next_fnd - pd.offsets.BDay(cfg.roll_business_days_before_fnd)).date()),
             "positions": positions, "next_adds": next_adds, "performance": performance, "history": history_rows,
-            "expected": EXPECTED}
+            "expected": EXPECTED, "working": working}
+
+
+def working_shadow(trades: pd.DataFrame, bars: pd.DataFrame, gap_c: pd.Series, cost: float) -> dict:
+    """The candidate execution rule (live/working.py SHADOW) run on every forward anchored position, next to holding
+    it. Shadow only: nothing here changes the signal, the positions or the ledger."""
+    ctx = context_path(gap_c, CONTEXT_BARS, FORWARD_START - pd.Timedelta(days=7)).reindex(bars.index).values
+    open_, high, low = bars["W_open"].values, bars["W_high"].values, bars["W_low"].values
+    forward = trades.loc[trades["exit_time"] >= FORWARD_START, "position"].unique()
+    rows = []
+    for _, members in trades[trades["position"].isin(forward)].groupby("position"):
+        is_open = bool((members["status"] != "closed").any())
+        held = work(members, open_, high, low, ctx, cost, None, None)
+        worked = work(members, open_, high, low, ctx, cost, **SHADOW, decide_last=is_open)
+        last = int(members["exit_bar"].max())
+        rows.append({"start": str(bars.index[int(members["entry_bar"].min())]), "side": "long" if members["side"].iloc[0] > 0 else "short",
+                     "entries": len(members), "status": "open" if is_open else "closed",
+                     "end": "" if is_open else str(bars.index[last]),
+                     "hold_net_c": float(held["net_c"]), "work_net_c": float(worked["net_c"]),
+                     "hold_mae_c": float(held["mae_c"]), "work_mae_c": float(worked["mae_c"]), "trips": int(worked["trips"]),
+                     "lots_now": int(worked["lots_now"]) if is_open else 0, "action_now": worked["action_now"],
+                     "ctx_now": None if np.isnan(ctx[last]) else float(ctx[last])})
+    return {"rule": SHADOW_NAME, "positions": sorted(rows, key=lambda r: r["start"], reverse=True)}
 
 
 def locked_state(cfg, evaluate, bars, features) -> dict:
@@ -227,6 +258,27 @@ def backfill_ctx(ledger: pd.DataFrame, history: list[dict], key) -> bool:
     return changed
 
 
+# ---- the working rule's shadow record: one line per CLOSED forward position, written once (like the ledger)
+WORKING_LEDGER = STRATEGY_DIR / "forward_ledger" / "working_shadow.csv"
+WORKING_COLUMNS = ["start", "side", "entries", "end", "hold_net_c", "work_net_c", "hold_mae_c", "work_mae_c", "trips",
+                   "rule", "first_seen_utc"]
+
+
+def update_working_ledger(state: dict) -> list[str]:
+    """Append each closed shadow position once; earlier lines are never changed."""
+    done = pd.read_csv(WORKING_LEDGER, dtype=str) if WORKING_LEDGER.exists() else pd.DataFrame(columns=WORKING_COLUMNS)
+    seen = set(done["start"] + "|" + done["side"])
+    working = state["anchored"]["working"]
+    new = [{**{k: r[k] for k in WORKING_COLUMNS if k in r}, "rule": working["rule"], "first_seen_utc": str(now_utc().floor("s"))}
+           for r in working["positions"] if r["status"] == "closed" and f"{r['start']}|{r['side']}" not in seen]
+    if new:
+        pd.DataFrame(new, columns=WORKING_COLUMNS).round(2).to_csv(WORKING_LEDGER, mode="a", header=not WORKING_LEDGER.exists(), index=False)
+    if not seen:                                   # the first run fills in the forward history: no events for it
+        return []
+    return [f"WORKING (shadow) {r['side']} from {r['start'][5:16]} closed: worked {r['work_net_c']:+.1f} c vs held "
+            f"{r['hold_net_c']:+.1f} c" for r in new]
+
+
 # ---- my discretionary trades ("disc entries"), next to the model. Append-only like the ledger: one "open" line per
 # trade and later one "close" line with the same id. Prices in cents; comparisons are before costs.
 DISC_FILE = STRATEGY_DIR / "forward_ledger" / "disc_trades.jsonl"
@@ -316,6 +368,11 @@ def events_between(old: dict | None, new: dict) -> list[str]:
                 events.append(f"z crossed {sign * level:+.1f} ({name} side)")
     if a_old["tradable"] != a_new["tradable"]:
         events.append("TRADABLE again" if a_new["tradable"] else "NOT tradable: roll window")
+    old_actions = {(r["start"], r["side"]): r["action_now"] for r in a_old.get("working", {}).get("positions", [])}
+    for r in a_new.get("working", {}).get("positions", []):
+        if r["action_now"] and old_actions.get((r["start"], r["side"])) != r["action_now"]:
+            events.append(f"WORKING (shadow) {r['side']} from {r['start'][5:16]}: {r['action_now'].upper()} at the next open "
+                          f"(ctx {r['ctx_now']:.2f}, {r['lots_now']} lots on)")
     if old["locked"]["open"] != new["locked"]["open"]:
         events.append(f"LOCKED rule open positions {old['locked']['open']} -> {new['locked']['open']}")
     return events
@@ -368,7 +425,8 @@ def update(fetch_new: bool = True) -> dict:
         except Exception as error:
             corn_events.append(f"CORN QUOTE FAILED: {error}")
     revised = [line for line in state["fetch_log"] if "revised" in line and " 0 closes revised" not in line]
-    append_events(events_between(old, state) + revised + bean_events + corn_events + update_ledger(cfg, state))
+    append_events(events_between(old, state) + revised + bean_events + corn_events + update_ledger(cfg, state)
+                  + update_working_ledger(state))
     STATE_FILE.write_text(json.dumps(state, indent=1, default=str).replace("NaN", "null"))
     equity_chart(state)
     return state

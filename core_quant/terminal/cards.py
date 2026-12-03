@@ -70,6 +70,43 @@ def excursions_c(high: np.ndarray, low: np.ndarray, entry_price: float, side: in
     return float(max(entry_price - low.min(), 0.0)), float(min(entry_price - high.max(), 0.0))
 
 
+def position_excursions(entry_bar, exit_bar, side, entry_price, high: np.ndarray, low: np.ndarray) -> pd.DataFrame:
+    """Whole-position heat: same-side entries that overlap in time form one position (first entry until all are
+    closed). An entry is open on its bars entry_bar..exit_bar (inclusive, as excursions_c). On each bar the open
+    entries are marked at that bar's worst price for the side (low for longs, high for shorts) and summed:
+    mae_c = the worst sum (<= 0), cents for 1 contract per entry. Returns one row per position with
+    "position" = the label each entry got (position_of, same order as the inputs) in .attrs."""
+    trades = pd.DataFrame({"entry_bar": entry_bar, "exit_bar": exit_bar, "side": side, "entry_price": entry_price})
+    label = np.full(len(trades), -1)
+    rows = []
+    for sign in (1, -1):
+        same = trades[trades["side"] == sign].sort_values("entry_bar")
+        start, end, members = None, -1, []
+        for index, t in list(same.iterrows()) + [(None, None)]:
+            if t is None or t.entry_bar > end:                      # flat before this entry: close the last position
+                if members:
+                    group = trades.loc[members]
+                    worst, worst_bar, most_open = 0.0, start, 0
+                    for bar in range(start, end + 1):
+                        live = group[(group["entry_bar"] <= bar) & (group["exit_bar"] >= bar)]
+                        mark = low[bar] if sign > 0 else high[bar]
+                        pnl = float((sign * (mark - live["entry_price"])).sum())
+                        most_open = max(most_open, len(live))
+                        if pnl < worst:
+                            worst, worst_bar = pnl, bar
+                    label[members] = len(rows)
+                    rows.append({"side": sign, "first_bar": start, "last_bar": end, "entries": len(members),
+                                 "most_open": most_open, "mae_c": worst, "worst_bar": worst_bar})
+                if t is None:
+                    break
+                start, end, members = int(t.entry_bar), int(t.exit_bar), []
+            members.append(index)
+            end = max(end, int(t.exit_bar))
+    positions = pd.DataFrame(rows, columns=["side", "first_bar", "last_bar", "entries", "most_open", "mae_c", "worst_bar"])
+    positions.attrs["position_of"] = label
+    return positions
+
+
 if __name__ == "__main__":
     # self-check: the last value is ranked against the earlier ones only
     gaps = pd.Series([1.0, -2.0, 3.0, -4.0, 2.5])
@@ -79,6 +116,10 @@ if __name__ == "__main__":
     assert path.loc[4] == gap_context(gaps, 4) and path.loc[2] == 1.0 and list(path.index) == [2, 3, 4]
     assert excursions_c(np.array([603.0, 601.0]), np.array([596.0, 598.0]), 600.0, 1) == (3.0, -4.0)
     assert excursions_c(np.array([603.0, 601.0]), np.array([596.0, 598.0]), 600.0, -1) == (4.0, -3.0)
+    # two overlapping longs (100 then 95) and a later one: worst bar 2 has low 94 -> (94-100) + (94-95) = -7
+    high_, low_ = np.array([101.0, 99, 96, 97, 99, 99, 99]), np.array([99.0, 96, 94, 95, 98, 97, 98])
+    pos = position_excursions([0, 2, 5], [3, 4, 6], [1, 1, 1], [100.0, 95.0, 98.0], high_, low_)
+    assert list(pos["mae_c"]) == [-7.0, -1.0] and list(pos["entries"]) == [2, 1] and list(pos.attrs["position_of"]) == [0, 0, 1]
     card = SignalCard("Wheat", "test", "fast", 600.0, 592.5, 7.5, 0.25, 0.9, "SHORT", "2026-11-18")
     assert card.gap_ticks == 30
     print("cards.py self-check OK")
