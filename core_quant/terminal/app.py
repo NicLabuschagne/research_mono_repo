@@ -9,10 +9,10 @@ Terminal PREVIEW: every strategy's signal cards on one screen, grouped two ways.
   Strategies [2]  one panel per strategy: the same cards plus that strategy's own lines (positions, forward results)
   History [3]     each strategy's trades          Tear sheet [4]  forward vs expectation + equity
   My log [5]      what I would do (shared with the old wheat dashboard's log)
+  Charts [6]      pick a chart, Enter opens it in the browser (candles + every anchored ledger entry / exit)
 
-It re-reads everything every POLL_MINUTES; the wheat numbers come from the wheat-corn engine's state.json, so keep
-the wheat dashboard (or engine) running to keep them fresh. The only write is "l" (my log).
-Keys: r refresh · l log my action · t equity chart · 1-5 tabs · q quit
+It fetches fresh data from LSE and re-reads everything every POLL_MINUTES. The only write is "l" (my log).
+Keys: r refresh · l log my action · t equity chart · 1-6 tabs · q quit
 """
 from collections import defaultdict
 
@@ -20,11 +20,12 @@ import pandas as pd
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import VerticalScroll
-from textual.widgets import DataTable, Footer, Sparkline, Static, TabbedContent, TabPane
+from textual.widgets import DataTable, Footer, OptionList, Sparkline, Static, TabbedContent, TabPane
 
 from core_quant.terminal.cards import SignalCard
+from strategies.wheat_corn_lag.live import engine
 
-POLL_MINUTES = 15
+POLL_MINUTES = 5
 GREEN, RED, AMBER, MUTED = "#3fb950", "#f85149", "#d29922", "#8b949e"
 
 
@@ -32,7 +33,7 @@ def curve_placeholders() -> list[SignalCard]:
     """shortcut: rows only, no model - replace with the curve research's own cards once it has a signal."""
     return [SignalCard(market, "Curve structure", "-", None, None, None, 0.25, None, "not built", "-",
                        instrument=spread, note="placeholder: curve research in progress")
-            for market, spread in [("Wheat", "ZW calendar"), ("Beans", "ZS calendar")]]
+            for market, spread in [("Wheat", "ZW calendar"), ("Beans", "ZS calendar"), ("Corn", "ZC calendar")]]
 
 
 def producers() -> list:
@@ -45,6 +46,12 @@ def detail_producers() -> list:
     """Each entry returns a list of StrategyDetail (History / Tear sheet tabs)."""
     from strategies.wheat_corn_lag.live.cards import wheat_details
     return [wheat_details]
+
+
+def chart_producers() -> dict:
+    """Charts tab: name -> function that writes an HTML chart and returns its path. Add a chart here."""
+    from strategies.wheat_corn_lag.live.charts import wheat_trades_chart
+    return {"Wheat 15m · anchored trades": wheat_trades_chart}
 
 
 def journal():
@@ -116,11 +123,14 @@ class Terminal(App):
                 Binding("t", "open_chart", "equity chart"), Binding("1", "tab('markets')", "markets"),
                 Binding("2", "tab('strategies')", "strategies"), Binding("3", "tab('history')", "history"),
                 Binding("4", "tab('tearsheet')", "tear sheet"), Binding("5", "tab('mylog')", "my log"),
+                Binding("6", "tab('charts')", "charts"),
                 Binding("q", "quit", "quit")]
 
     def __init__(self):
         super().__init__()
         self.charts: list[str] = []
+        self.polling = False
+        self.last_poll_error: str | None = None
 
     def compose(self) -> ComposeResult:
         yield Static("loading cards ...", id="status")
@@ -135,6 +145,8 @@ class Terminal(App):
                 yield VerticalScroll(id="tearsheet_body")
             with TabPane("My log [5]", id="mylog"):
                 yield DataTable(id="mylog_table", zebra_stripes=True, cursor_type="none")
+            with TabPane("Charts [6]", id="charts"):
+                yield OptionList(*chart_producers(), id="chart_list")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -142,8 +154,23 @@ class Terminal(App):
         self.set_interval(POLL_MINUTES * 60, self.action_refresh)
 
     def action_refresh(self) -> None:
-        self.query_one("#status", Static).update(f"[{AMBER}]● reading cards ...[/]")
-        self.run_worker(self.load, thread=True, exclusive=True)
+        if not self.polling:
+            self.polling = True
+            self.query_one("#status", Static).update(f"[{AMBER}]● polling LSE ...[/]")
+            self.run_worker(self.poll, thread=True, exclusive=True)
+
+    def poll(self) -> None:
+        """Fetch fresh bars from LSE, then re-read all signal cards."""
+        error = None
+        try:
+            engine.update(fetch_new=True)
+        except Exception as exc:
+            error = str(exc)
+            engine.append_events([f"POLL FAILED: {error}"])
+        finally:
+            self.polling = False
+            self.last_poll_error = error
+        self.load()
 
     def load(self) -> None:
         cards, details, errors = [], [], []
@@ -159,8 +186,13 @@ class Terminal(App):
         self.show_log()
         now = pd.Timestamp.now(tz="UTC")
         problems = f"   [{RED}]{' · '.join(errors)}[/]" if errors else ""
-        self.query_one("#status", Static).update(f"[{GREEN}]●[/] {len(cards)} cards · read {now:%H:%M} UTC · "
-                                                 f"next in ≤ {POLL_MINUTES} min{problems}")
+        if self.polling:
+            status = f"[{AMBER}]● polling LSE ...[/]"
+        elif self.last_poll_error:
+            status = f"[{RED}]● POLL FAILED: {self.last_poll_error}[/]"
+        else:
+            status = f"[{GREEN}]●[/] idle · next in ≤ {POLL_MINUTES} min"
+        self.query_one("#status", Static).update(f"{status}   {len(cards)} cards · updated {now:%H:%M} UTC{problems}")
         by_market, by_strategy = defaultdict(list), defaultdict(list)
         for card in cards:
             by_market[card.market].append(card)
@@ -256,6 +288,21 @@ class Terminal(App):
             if os.path.exists(path):
                 os.startfile(path)                       # Windows: the default image viewer
                 return
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        name = str(event.option.prompt)
+        self.query_one("#status", Static).update(f"[{AMBER}]● building {name} ...[/]")
+        self.run_worker(lambda: self.open_html(name), thread=True)
+
+    def open_html(self, name: str) -> None:
+        """Build the chart off the UI thread, then open it in the default browser."""
+        import os
+        try:
+            os.startfile(chart_producers()[name]())          # Windows: the default app for .html
+            message = f"[{GREEN}]●[/] opened {name} in the browser"
+        except Exception as error:
+            message = f"[{RED}]● chart failed: {error}[/]"
+        self.call_from_thread(self.query_one("#status", Static).update, message)
 
     def action_tab(self, tab: str) -> None:
         self.query_one(TabbedContent).active = tab
