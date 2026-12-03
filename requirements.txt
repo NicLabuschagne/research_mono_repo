@@ -1,6 +1,7 @@
 pandas
 numpy
 matplotlib
+plotly              # terminal Charts tab (interactive candles)
 seaborn
 statsmodels
 scikit-learn

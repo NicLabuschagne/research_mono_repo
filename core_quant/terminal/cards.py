@@ -53,11 +53,32 @@ def gap_context(gaps: pd.Series, window_bars: int) -> float | None:
     return float((history < now).mean())
 
 
+def context_path(gaps: pd.Series, window_bars: int, since: pd.Timestamp) -> pd.Series:
+    """gap_context on every bar from since on: what the ctx column read at each of those bars."""
+    values = gaps.dropna().abs()
+    out = {}
+    for i in np.flatnonzero(values.index >= since):
+        if i >= 1:
+            out[values.index[i]] = float((values.values[max(i - window_bars, 0):i] < values.values[i]).mean())
+    return pd.Series(out, dtype=float)
+
+
+def excursions_c(high: np.ndarray, low: np.ndarray, entry_price: float, side: int) -> tuple[float, float]:
+    """(MFE, MAE) in cents over the bars held: best move for us (>= 0) and worst move against us (<= 0)."""
+    if side > 0:
+        return float(max(high.max() - entry_price, 0.0)), float(min(low.min() - entry_price, 0.0))
+    return float(max(entry_price - low.min(), 0.0)), float(min(entry_price - high.max(), 0.0))
+
+
 if __name__ == "__main__":
     # self-check: the last value is ranked against the earlier ones only
     gaps = pd.Series([1.0, -2.0, 3.0, -4.0, 2.5])
     assert gap_context(gaps, 4) == 0.5                      # |2.5| beats 1 and 2, not 3 and 4
     assert gap_context(pd.Series([5.0, -10.0]), 10) == 1.0
+    path = context_path(pd.Series([1.0, -2.0, 3.0, -4.0, 2.5], index=pd.RangeIndex(5)), 4, 2)
+    assert path.loc[4] == gap_context(gaps, 4) and path.loc[2] == 1.0 and list(path.index) == [2, 3, 4]
+    assert excursions_c(np.array([603.0, 601.0]), np.array([596.0, 598.0]), 600.0, 1) == (3.0, -4.0)
+    assert excursions_c(np.array([603.0, 601.0]), np.array([596.0, 598.0]), 600.0, -1) == (4.0, -3.0)
     card = SignalCard("Wheat", "test", "fast", 600.0, 592.5, 7.5, 0.25, 0.9, "SHORT", "2026-11-18")
     assert card.gap_ticks == 30
     print("cards.py self-check OK")

@@ -31,6 +31,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from core_quant.terminal.cards import excursions_c, gap_context
 from strategies.wheat_corn_lag.anchored_rule import (anchored_book, anchored_gap, anchored_signal,
                                                      make_anchored_evaluator, slow_signal)
 from strategies.wheat_corn_lag.features import BARS_PER_SESSION
@@ -41,6 +42,7 @@ from strategies.wheat_corn_lag.strategy import STRATEGY_DIR, load, wheat_first_n
 LIVE_DIR = STRATEGY_DIR / "runs" / "live"
 STATE_FILE, EVENTS_FILE, ACTIONS_FILE = LIVE_DIR / "state.json", LIVE_DIR / "events.jsonl", LIVE_DIR / "my_actions.jsonl"
 FORWARD_START = pd.Timestamp("2026-11-03", tz="UTC")       # the day after the locked rule's lock
+CONTEXT_BARS = 20 * BARS_PER_SESSION                       # ctx = |gap| percentile vs the previous 20 sessions
 # what the walk-forward led us to expect (runs/20261117-114551_validation, walk-forward picks 2021-2025)
 EXPECTED = {"net_per_trade_c": 3.13, "hit_rate": 0.68, "per_week": 1.64, "share_fair_value": 0.74,
             "avg_winner_c": 9.35, "avg_loser_c": -9.90}
@@ -102,11 +104,21 @@ def anchored_state(cfg, bars, features) -> dict:
         performance.update({key: float(value) for key, value in cents_row(forward, cost).items() if key != "trades"})
 
     history = trades[trades["exit_time"] >= FORWARD_START].sort_values("entry_time", ascending=False)
+    gap_c = pd.Series(price - fair, index=bars.index)     # the card's fast gap, signed cents
+    high, low = bars["W_high"].values, bars["W_low"].values
+    at_signal, excursion = {}, {}
+    for t in history.itertuples():
+        # the decision bar is the one BEFORE the entry bar (the entry fills at the entry bar's open)
+        at_signal[t.Index] = (gap_context(gap_c.iloc[:t.entry_bar], CONTEXT_BARS), float(gap_c.iloc[t.entry_bar - 1]))
+        # held from the entry bar's open through the exit bar (a fair-value exit fills at the NEXT bar's open)
+        excursion[t.Index] = excursions_c(high[t.entry_bar:t.exit_bar + 1], low[t.entry_bar:t.exit_bar + 1], t.entry_price, t.side)
     history_rows = [{"entry_time": str(t.entry_time), "side": "long" if t.side > 0 else "short", "entry_number": int(t.rung),
                      "z_at_signal": float(t.z_at_signal), "entry_price": float(t.entry_price),
                      "exit_time": "" if t.status != "closed" else str(t.exit_time), "exit_reason": t.exit_reason if t.status == "closed" else t.status,
                      "exit_price": float(t.entry_price + t.side * t.move_c) if t.status == "closed" else None,
-                     "net_c": float(t.net_c), "slow_agrees": not bool(t.disagree)} for t in history.itertuples()]
+                     "net_c": float(t.net_c), "slow_agrees": not bool(t.disagree),
+                     "ctx": at_signal[t.Index][0], "gap_c": round(at_signal[t.Index][1], 2),
+                     "mfe_c": excursion[t.Index][0], "mae_c": excursion[t.Index][1]} for t in history.itertuples()]
 
     fnds = wheat_first_notice_days(bars.index[-1].year, bars.index[-1].year + 1)
     next_fnd = fnds[fnds >= bars.index[-1].normalize()][0]
@@ -151,13 +163,14 @@ def locked_state(cfg, evaluate, bars, features) -> dict:
 # ---- the forward track record: append-only, never rewritten
 LEDGER_FILE = STRATEGY_DIR / "forward_ledger" / "trades.csv"     # NOT under runs/: tracked by git, commit it
 LEDGER_COLUMNS = ["event", "rule", "entry_time", "side", "entry_number", "entry_price", "exit_time", "exit_reason",
-                  "net_c", "first_seen_utc", "seen_live", "config_hash", "git_commit"]
+                  "net_c", "first_seen_utc", "seen_live", "config_hash", "git_commit", "ctx", "gap_c", "ctx_source"]
 LIVE_WINDOW = pd.Timedelta(minutes=45)    # seen within 45 min of the bar that caused it = seen live, not rebuilt later
 
 
 def update_ledger(cfg, state: dict) -> list[str]:
     """Write each trade's opening and closing ONCE, the first time the engine sees it, with the code version.
-    Earlier lines are never changed. If a recompute later disagrees with the ledger (a revised bar, a code change),
+    Earlier lines are never changed, with one exception: an "opened" line with no ctx (written before ctx was
+    recorded) gets the recomputed ctx / gap once, marked ctx_source = "backfill". If a recompute later disagrees with the ledger (a revised bar, a code change),
     that is reported as an event; the ledger keeps what was seen at the time."""
     from core_quant.config import git_state
     from core_quant.walk_forward import config_hash
@@ -166,6 +179,8 @@ def update_ledger(cfg, state: dict) -> list[str]:
     LEDGER_FILE.parent.mkdir(parents=True, exist_ok=True)
     ledger = pd.read_csv(LEDGER_FILE, dtype=str) if LEDGER_FILE.exists() else pd.DataFrame(columns=LEDGER_COLUMNS)
     key = lambda row: f"{row['rule']}|{row['entry_time']}|{row['side']}|{row['entry_number']}"
+    if backfill_ctx(ledger, state["anchored"]["history"], key):
+        ledger[LEDGER_COLUMNS].to_csv(LEDGER_FILE, index=False)     # same rows, ctx cells filled; appends follow
     opened = {key(row) for _, row in ledger[ledger["event"] == "opened"].iterrows()}
     closed = {key(row): row for _, row in ledger[ledger["event"] == "closed"].iterrows()}
     now = now_utc().floor("s")
@@ -181,7 +196,8 @@ def update_ledger(cfg, state: dict) -> list[str]:
             current.add(k)
             if k not in opened:
                 live = now - pd.Timestamp(trade["entry_time"]) <= LIVE_WINDOW
-                new_lines.append({**row, "event": "opened", "first_seen_utc": str(now), "seen_live": live, **version})
+                at_signal = {"ctx": trade["ctx"], "gap_c": trade["gap_c"], "ctx_source": "at open"} if "ctx" in trade else {}
+                new_lines.append({**row, "event": "opened", "first_seen_utc": str(now), "seen_live": live, **version, **at_signal})
             if trade["exit_time"] and k not in closed:
                 live = now - pd.Timestamp(trade["exit_time"]) <= LIVE_WINDOW
                 new_lines.append({**row, "event": "closed", "exit_time": trade["exit_time"], "exit_reason": trade["exit_reason"],
@@ -196,11 +212,27 @@ def update_ledger(cfg, state: dict) -> list[str]:
     return events
 
 
+def backfill_ctx(ledger: pd.DataFrame, history: list[dict], key) -> bool:
+    """Fill ctx / gap_c on anchored "opened" lines that have none, from the recompute. Returns True if any changed."""
+    for column in ["ctx", "gap_c", "ctx_source"]:
+        if column not in ledger:
+            ledger[column] = pd.Series(None, index=ledger.index, dtype=object)   # text cells, like the rest (dtype=str)
+    recomputed = {key({"rule": "anchored", **r, "entry_number": str(r["entry_number"])}): r for r in history}
+    changed = False
+    for index, row in ledger.iterrows():
+        k = key(row)
+        if row["event"] == "opened" and pd.isna(row["ctx"]) and k in recomputed and recomputed[k].get("ctx") is not None:
+            ledger.loc[index, ["ctx", "gap_c", "ctx_source"]] = [str(recomputed[k]["ctx"]), str(recomputed[k]["gap_c"]), "backfill"]
+            changed = True
+    return changed
+
+
 # ---- my discretionary trades ("disc entries"), next to the model. Append-only like the ledger: one "open" line per
 # trade and later one "close" line with the same id. Prices in cents; comparisons are before costs.
 DISC_FILE = STRATEGY_DIR / "forward_ledger" / "disc_trades.jsonl"
 MATCH_WINDOW = pd.Timedelta(hours=2)      # a model trade on the same side entered within 2 h of mine = "the model's trade"
 BEANS_SYMBOL = "SOYBEANS.F"               # LSE has beans but no meal / oil, so no bean fair value yet: price only
+CORN_SYMBOL = "CORN.F"                    # LSE corn futures front-month price
 
 
 def log_disc(record: dict) -> None:
@@ -248,6 +280,14 @@ def bean_quote() -> dict:
     import os
     from lse import LSE
     bar = LSE(api_key=os.environ["LSE_API_KEY"]).candles(BEANS_SYMBOL, "15m", limit=1, order="desc")[0]
+    return {"price": float(bar["close"]), "bar_utc": bar["timestamp"]}
+
+
+def corn_quote() -> dict:
+    """Last corn price (the newest 15-minute bar, possibly still forming: a mark, not a signal)."""
+    import os
+    from lse import LSE
+    bar = LSE(api_key=os.environ["LSE_API_KEY"]).candles(CORN_SYMBOL, "15m", limit=1, order="desc")[0]
     return {"price": float(bar["close"]), "bar_utc": bar["timestamp"]}
 
 
@@ -315,14 +355,20 @@ def update(fetch_new: bool = True) -> dict:
              "anchored": anchored_state(cfg, bars, features), "locked": locked_state(cfg, evaluate, bars, features)}
     old = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else None
     bean_events = []
+    corn_events = []
     state["beans"] = (old or {}).get("beans", {})
+    state["corn"] = (old or {}).get("corn", {})
     if fetch_new:
         try:                                        # a beans failure must not stop the wheat update
             state["beans"] = bean_quote()
         except Exception as error:
             bean_events.append(f"BEANS QUOTE FAILED: {error}")
+        try:                                        # a corn failure must not stop the wheat update
+            state["corn"] = corn_quote()
+        except Exception as error:
+            corn_events.append(f"CORN QUOTE FAILED: {error}")
     revised = [line for line in state["fetch_log"] if "revised" in line and " 0 closes revised" not in line]
-    append_events(events_between(old, state) + revised + bean_events + update_ledger(cfg, state))
+    append_events(events_between(old, state) + revised + bean_events + corn_events + update_ledger(cfg, state))
     STATE_FILE.write_text(json.dumps(state, indent=1, default=str).replace("NaN", "null"))
     equity_chart(state)
     return state

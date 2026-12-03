@@ -19,13 +19,11 @@ import numpy as np
 
 from core_quant.terminal.cards import SignalCard, StrategyDetail, gap_context
 from strategies.wheat_corn_lag.anchored_rule import anchored_gap
-from strategies.wheat_corn_lag.features import BARS_PER_SESSION
 from strategies.wheat_corn_lag.forward import LEGS
 from strategies.wheat_corn_lag.kalman_rule import TICK_CENTS, make_kalman_evaluator
-from strategies.wheat_corn_lag.live.engine import ACTIONS_FILE, STATE_FILE, now_utc
+from strategies.wheat_corn_lag.live.engine import ACTIONS_FILE, CONTEXT_BARS, STATE_FILE, now_utc
 from strategies.wheat_corn_lag.strategy import load
 
-CONTEXT_BARS = 20 * BARS_PER_SESSION
 ANCHORED, LOCKED = "Wheat-corn anchored", "Wheat-corn locked K20"
 
 
@@ -71,7 +69,7 @@ def locked_signal_word(locked: dict) -> str:
 def wheat_cards(state: dict | None = None, histories: dict | None = None) -> list[SignalCard]:
     state = state or json.loads(STATE_FILE.read_text())
     histories = histories if histories is not None else gap_histories()
-    a, locked, beans = state["anchored"], state["locked"], state.get("beans", {})
+    a, locked, beans, corn = state["anchored"], state["locked"], state.get("beans", {}), state.get("corn", {})
     as_of = state["last_bar_end_utc"][:16]
     perf = a["performance"]
     fast = SignalCard(
@@ -91,7 +89,10 @@ def wheat_cards(state: dict | None = None, histories: dict | None = None) -> lis
     bean = SignalCard("Beans", "Crush fair value", "fast", beans.get("price"), None, None, 0.25, None, "no model",
                       (beans.get("bar_utc") or "")[:16].replace("T", " "), instrument="ZS front",
                       note="price only (no live meal / oil feed)")
-    return [fast, slow, bean]
+    corn_card = SignalCard("Corn", "Corn fair value", "fast", corn.get("price"), None, None, 0.25, None, "no model",
+                           (corn.get("bar_utc") or "")[:16].replace("T", " "), instrument="ZC front",
+                           note="price only (CORN.F from LSE)")
+    return [fast, slow, bean, corn_card]
 
 
 def wheat_details(state: dict | None = None) -> list[StrategyDetail]:
@@ -101,9 +102,10 @@ def wheat_details(state: dict | None = None) -> list[StrategyDetail]:
     perf, expected = a["performance"], a["expected"]
     anchored = StrategyDetail(
         ANCHORED,
-        ["entry (UTC)", "side", "entry #", "z", "price", "exit (UTC)", "exit", "net c", "slow"],
-        [[r["entry_time"][:16], r["side"], r["entry_number"], r["z_at_signal"], r["entry_price"], r["exit_time"][:16],
-          r["exit_reason"], r["net_c"], "agree" if r["slow_agrees"] else "disagree"] for r in a["history"]],
+        ["entry (UTC)", "side", "entry #", "z", "ctx", "price", "exit (UTC)", "exit", "net c", "MFE c", "MAE c", "slow"],
+        [[r["entry_time"][:16], r["side"], r["entry_number"], r["z_at_signal"], r.get("ctx"), r["entry_price"],
+          r["exit_time"][:16], r["exit_reason"], r["net_c"], r.get("mfe_c"), r.get("mae_c"),
+          "agree" if r["slow_agrees"] else "disagree"] for r in a["history"]],
         [("closed trades", perf["trades"], "-"), ("trades a week", perf["per_week"], expected["per_week"]),
          ("net per trade c", perf.get("net_per_trade_c"), expected["net_per_trade_c"]),
          ("win rate", perf.get("hit_rate"), expected["hit_rate"]),
