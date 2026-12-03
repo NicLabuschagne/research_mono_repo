@@ -67,7 +67,8 @@ def wheat_trades_chart() -> str:
     trades = ledger_trades(bars)
     start = trades["entry_time"].min() - pd.Timedelta(days=1) if len(trades) else bars.index[-1] - pd.Timedelta(days=3)
     bars = bars[bars.index >= start]
-    ctx = context_path(gap_histories()["fast"], CONTEXT_BARS, start)
+    gaps = gap_histories()["fast"]
+    ctx = context_path(gaps, CONTEXT_BARS, start)
     cost = load().anchored_rule.cost_ticks * TICK_CENTS
 
     # x as text labels so closed-market hours take no space (a category axis, like price_chart's side-by-side bars)
@@ -103,11 +104,25 @@ def wheat_trades_chart() -> str:
     figure.add_trace(go.Scatter(x=trades["entry_time"].map(label), y=trades["ctx"], mode="markers", name="ctx at signal",
                                 marker=dict(color=COLOUR, size=7), hoverinfo="y+x"), row=2, col=1)
 
+    # % to fair value while each trade is held: 1 - gap now / gap at the signal bar (0 = at entry, 1 = at fair value,
+    # < 0 = gap widened against us, > 1 = past fair value). One line, broken between trades (None).
+    x, y, text = [], [], []
+    for t in trades.itertuples():
+        signal_gap = gaps.loc[:t.entry_time].iloc[-2]                    # the bar before the entry bar
+        held = gaps.loc[t.entry_time:(t.exit_time if pd.notna(t.exit_time) else gaps.index[-1])]
+        held = held[held.index.isin(bars.index)]
+        x += [label(i) for i in held.index] + [None]
+        y += list(1 - held.values / signal_gap) + [None]
+        text += [f"{t.side} #{t.entry_number} from {label(t.entry_time)}"] * len(held) + [None]
+    figure.add_trace(go.Scatter(x=x, y=y, mode="lines", name="% to fair value (per trade)", text=text,
+                                line=dict(color="#3fb950", width=1.2), hovertemplate="%{text}<br>%{y:.0%}<extra></extra>"),
+                     row=2, col=1)
+
     figure.update_layout(title=f"Wheat 15m · anchored trades ({len(trades)}) · bar times UTC", template="plotly_dark",
                          xaxis_rangeslider_visible=False, height=900)
     figure.update_xaxes(type="category", nticks=20)
     figure.update_yaxes(title_text="cents/bu", row=1, col=1)
-    figure.update_yaxes(title_text="ctx", range=[0, 1.02], row=2, col=1)
+    figure.update_yaxes(title_text="ctx · to fair value", range=[-0.6, 1.3], row=2, col=1)
     path = LIVE_DIR / "wheat_trades.html"
     figure.write_html(path, include_plotlyjs=True)    # self-contained: opens offline
     return str(path)
