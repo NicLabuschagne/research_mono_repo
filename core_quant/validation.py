@@ -19,7 +19,7 @@ def quick_adf(series: pd.Series) -> dict[str, Any]:
     if adfuller is None:
         raise ImportError("statsmodels is not installed")
     clean = series.dropna()
-    stat, pvalue, n_lags, *_ = adfuller(clean, autolag="AIC")
+    stat, pvalue, n_lags, *_ = adfuller(clean, autolag="AIC", result_object=False)
     return {
         "stat": float(stat),
         "pvalue": float(pvalue),
@@ -36,7 +36,7 @@ def ad_fuller_test(df: pd.DataFrame) -> dict[str, Any]:
 
 # ── Factor screening ───────────────────────────────────────────────────────────
 
-def ic_rank_spearman(df: pd.DataFrame, features: list[str], target: str) -> pd.DataFrame:
+def ic_rank_spearman(df: pd.DataFrame, features: list[str], target: list) -> pd.DataFrame:
     """Rank IC of each feature against one target column.
     Returns one row per feature with the IC, its p-value, and the sample size.
     """
@@ -90,6 +90,65 @@ def ic_decay(df: pd.DataFrame, features: list[str], horizons: list[int],
         columns[horizon] = result["ic"].astype(float)
 
     return pd.DataFrame(columns)
+
+# find the optimal IC window
+def find_optimal_ic_horizon(signal, returns, horizons):
+    if horizons is None:
+        horizons = [1, 2, 3, 4, 5]
+    results = {}
+    for h in horizons:
+        fwd_ret = np.full_like(returns, np.nan)
+        fwd_ret[:-h]= np.sum([np.roll(returns, -i) for i in range(1, h + 1)], axis=0)[:-h]
+        valid = ~np.isnan(signal) & ~np.isnan(fwd_ret)
+        ic, _ = spearmanr(signal[valid], fwd_ret[valid])
+        results[h] = ic
+
+    optimal = max(results, key=lambda k: abs(results[k]))
+    return({"ic_by_horizon": results, "optimal": optimal})
+
+# Analyze IC matrix for multi products
+def ic_matrix_by_product(df: pd.DataFrame, signals: list, targets: list):
+    ic_results = {}
+    for product in df["product"].unique():
+      # Keep individual product's rows
+      product_rows = df[df["product"] == product]
+
+      for signal in signals:
+        for target in targets:
+          # Calculate Spearman IC and p-value, omitting NaNs
+          ic, p_val = spearmanr(product_rows[signal], product_rows[target], nan_policy="omit")
+
+          # Store under a tuple key (product, signal, target)
+          ic_results[(product, signal, target)] = {"ic": ic, "p_value": p_val}
+    ic_df = pd.DataFrame.from_dict(ic_results, orient="index")
+    ic_matrix = ic_df["ic"].unstack(level=2)
+    return ic_matrix
+
+# Validation of stationarity for multi products
+def multi_product_stationarity_test(df: pd.DataFrame, cols: list):
+    stationarity = {}
+    for product in df["product"].unique():
+        # Keep individual products rows
+        product_rows = df[df["product"] == product]
+        # loop through additional column
+        for column in cols:
+        # store under products name
+            stationarity[(product,column)] = quick_adf(product_rows[column])
+
+    stationarity_table = pd.DataFrame(stationarity).T
+    return stationarity_table
+
+# t stat analysis for multi products
+def t_stat_matrix_multi_product(df: pd.DataFrame, signal: list, tar: list, overlap: list):
+    t_stat_results = {}
+    for product in df["product"].unique():
+        product_rows = df[df["product"] == product].sort_values("date")
+        for horizon, target in enumerate(tar, start=1):
+            for sig in signal:
+                stats = nw_t_stat(product_rows, [sig], target, lags=horizon)
+                t_stat_results[(product, sig, target)] = stats.loc[sig]
+    t_stat_matrix = pd.DataFrame.from_dict(t_stat_results, orient="index").unstack(level=2)
+    return t_stat_matrix
 
 # Block Permutation - Is the Edge real
 def block_permutation_ic(signal: pd.Series, returns: pd.Series, block_size: int = 5, n_perms: int = 1000,

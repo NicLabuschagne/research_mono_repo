@@ -10,12 +10,13 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from pandas import DataFrame, Series
 
 try:
     from lse import LSE           # optional data feed; everything else works without it
 except ImportError:
     LSE = None
-
+import akshare as ak
 
 # ── Workspace paths ────────────────────────────────────────────────────────────
 
@@ -150,6 +151,168 @@ def load_lse_data(client, asset: str, timeframe: str, limit):
           .sort_index())
     return df
 
+
+### Data Series from Akshare
+OHLCV_FIELDS = ["datetime", "open", "high", "low", "close", "volume", "hold"]
+# build func
+def fetch_sina_ohlcv(symbols: dict[str, str], period: int = 30):
+    frames = []
+    for sym, name in symbols.items():
+        raw_df = ak.futures_zh_min_sina(symbol=sym, period=period)
+        #raw_df["datetime"] = pd.to_datetime(raw_df["datetime"])
+        #raw_df.set_index("datetime", inplace=True)
+        raw_df = raw_df.assign(symbol=sym, name=name)
+        frames.append(raw_df[["symbol", "name"] + OHLCV_FIELDS])
+    return pd.concat(frames, ignore_index=True).sort_values(["datetime", "symbol"])
+
+
+# Dce curve function
+def build_dce_curve(products: list[str], years: range, months: list[int]) -> pd.DataFrame:
+    import time
+    all_contracts = []
+    for prod in products:
+        for year in years:
+            for month in months:
+                symbol = f"{prod}{year:02d}{month:02d}"
+                try:
+                    df = ak.futures_zh_daily_sina(symbol=symbol)
+                    if df is not None and not df.empty:
+                        df["symbol"] = symbol
+                        df["product"] = prod
+                        df["contract_yymm"] = f"20{year:02d}-{month:02d}"
+                        all_contracts.append(df)
+                except Exception as e:
+                    print(f"Skipping {symbol}: {e}")
+
+                time.sleep(0.3)
+
+    if not all_contracts:
+        return pd.DataFrame()
+
+    panel_df = pd.concat(all_contracts, ignore_index=True)
+    panel_df["date"] = pd.to_datetime(panel_df["date"])
+    panel_df = panel_df.sort_values(["product", "date", "contract_yymm"])
+    return panel_df
+
+# DCE rolling curve function
+def build_rolling_spread(panel_df: pd.DataFrame, product: str, value_col: str = "close") -> pd.DataFrame:
+    """
+    Build a ROLLING calendar spread for a single product.
+
+    For each trading date, finds all available contracts for that product,
+    sorts them by contract month (year then month), and takes the first 3.
+
+    Formula: spread_3 = 2 * Month1 - Month2 - Month3
+    where Month1, Month2, Month3 are the 3 nearest contracts by expiration.
+
+    Returns a DataFrame with columns:
+    - date, product
+    - month1_contract, month2_contract, month3_contract: the contract identifiers
+    - month1, month2, month3: prices of the three contracts
+    - spread_3: the weighted spread value
+    """
+    sub = panel_df[panel_df["product"] == product].copy()
+
+    result_rows = []
+
+    # Group by date
+    for date, date_group in sub.groupby("date"):
+        if len(date_group) < 3:
+            continue
+
+        # Sort by contract_yymm to get chronological order
+        sorted_contracts = date_group.sort_values("contract_yymm")
+
+        # Take the first 3 contracts (nearest expirations)
+        top3 = sorted_contracts.head(3)
+
+        if len(top3) == 3:
+            prices = top3[value_col].values
+            m1, m2, m3 = prices[0], prices[1], prices[2]
+            spread_3 = 2 * m1 - m2 - m3
+
+            contracts = top3["contract_yymm"].values
+            result_rows.append({
+                "date": date,
+                "product": product,
+                "month1_contract": contracts[0],
+                "month2_contract": contracts[1],
+                "month3_contract": contracts[2],
+                "month1": m1,
+                "month2": m2,
+                "month3": m3,
+                "spread_3": spread_3
+            })
+
+    if not result_rows:
+        return pd.DataFrame()
+
+    result = pd.DataFrame(result_rows)
+    result = result.sort_values("date").reset_index(drop=True)
+    return result
+
+# Build rolling spreads for ALL products and combine into one DataFrame
+def dce_rolling_spread_all(products: list[str], panel_df: pd.DataFrame) -> DataFrame | Series:
+    all_products = [products]
+    all_rolling_spreads = []
+    for prod in all_products:
+        rs = build_rolling_spread(panel_df, product=prod)
+        if not rs.empty:
+            all_rolling_spreads.append(rs)
+    combined_df = pd.concat(all_rolling_spreads, ignore_index=True)
+    return combined_df
+
+
+def build_oi_curve(panel_df: pd.DataFrame, n_slots: int = 3, price_col: str = "close") -> pd.DataFrame:
+    """
+    Continuous curve per product, front month rolled on open interest.
+
+    month1 = the contract with the most open interest YESTERDAY (no lookahead), and it
+    never rolls backwards. month2, month3 = the next listed contracts after month1.
+    Prices are NOT back-adjusted: each slot is the real contract price on that day, so the
+    spreads are true same-day curve spreads. For changes use the *_chg / *_ret columns,
+    which compare a contract with itself and so never jump on a roll.
+    """
+    df = panel_df.sort_values(["product", "date"]).copy()
+    df["expiry"] = pd.to_datetime(df["contract_yymm"])
+    df["chg"] = df.groupby("product")[price_col].diff()
+    df["ret"] = df.groupby("product")[price_col].pct_change()
+    df["prev_hold"] = df.groupby("product")["hold"].shift(1)
+
+    # 1) OI leader each day, judged on yesterday's OI
+    leader = (df.dropna(subset=["prev_hold"])
+                .sort_values("prev_hold")
+                .groupby(["product", "date"]).tail(1)
+                .set_index(["product", "date"])["expiry"]
+                .sort_index())
+    # 2) once rolled, never roll back to an older contract
+    front_floor = leader.groupby(level="product").cummax().rename("front_floor")
+    df = df.join(front_floor, on=["product", "date"])
+
+    # 3) slot 1, 2, 3 = front contract and the next ones out the curve
+    curve = df[df["expiry"] >= df["front_floor"]].sort_values(["product", "date", "expiry"])
+    curve["slot"] = curve.groupby(["product", "date"]).cumcount() + 1
+    curve = curve[curve["slot"] <= n_slots]
+
+    wide = curve.pivot(index=["product", "date"], columns="slot", values=["symbol", price_col, "chg", "ret"])
+    names = {"product": "_contract", price_col: "", "chg": "_chg", "ret": "_ret"}
+    wide.columns = [f"month{slot}{names[field]}" for field, slot in wide.columns]
+    # pivoting text and numbers together leaves every column as object; restore float dtypes
+    wide = wide.reset_index().infer_objects()
+
+    # spread level from real prices; its change compares each contract with itself, so no roll jumps
+    wide["spread_3"] = 2 * wide["month1"] - wide["month2"] - wide["month3"]
+    wide["spread_3_chg"] = 2 * wide["month1_chg"] - wide["month2_chg"] - wide["month3_chg"]
+    wide["rolled"] = wide["month1_contract"] != wide.groupby("product")["month1_contract"].shift(1)
+
+    keep = ["product", "date",
+            "month1_contract", "month2_contract", "month3_contract",
+            "month1", "month2", "month3", "spread_3",
+            "spread_3_chg", "month1_ret", "rolled"]
+    return wide[keep]
+
+
+
 # ── Common transforms ──────────────────────────────────────────────────────────
 def log_transform(df, cols=None):
     if cols is None:
@@ -229,4 +392,26 @@ def resample(df: pd.DataFrame, horizon: str) -> pd.DataFrame:
         "close": "last",
         "volume": "sum",
     }).dropna()
+    return df
+
+# Add target horizons for multiple futures curves
+horizons = [1, 2, 3, 4, 5]
+def add_curve_targets(df: pd.DataFrame, col: str, horizons: list) -> pd.DataFrame:
+    df = df.copy()
+    for horizon in horizons:
+        df[f"target_{horizon}_d"] = df.groupby("product")[col].shift(-horizon)
+    return df
+
+# Build cumulative ret targets
+def add_cum_spread_targets(df: pd.DataFrame, col, range: range) -> pd.DataFrame:
+    for h in range:
+        df[f"cum_target_{h}_d"] = df.groupby("product")[col].transform(lambda s: s.rolling(h).sum().shift(-h))
+    return df
+
+# normalize signal
+def z_score_multi_product(df: pd.DataFrame, signal_col: str, window: int):
+    grouped = df.groupby(["product", "month1_contract"])[signal_col]
+    rolling_mean = grouped.transform(lambda s: s.rolling(window).mean())
+    rolling_std = grouped.transform(lambda s: s.rolling(window).std())
+    df[f"{signal_col}_level_z"] = (df[signal_col] - rolling_mean) / rolling_std.replace(0, np.nan)
     return df
