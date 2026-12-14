@@ -63,7 +63,7 @@ def plot_ic_decay(ic_table: pd.DataFrame, title: str = "IC decay by horizon"):
     )
     ax.legend()
     plt.tight_layout()
-
+    return fig
 
 # Feature correlation
 def feature_corr(df: pd.DataFrame, features: list[str]) -> pd.DataFrame:
