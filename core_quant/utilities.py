@@ -16,7 +16,10 @@ try:
     from lse import LSE           # optional data feed; everything else works without it
 except ImportError:
     LSE = None
-import akshare as ak
+try:
+    import akshare as ak          # optional: only the DCE curve loaders need it
+except ImportError:
+    ak = None
 
 # ── Workspace paths ────────────────────────────────────────────────────────────
 
@@ -156,6 +159,8 @@ def load_lse_data(client, asset: str, timeframe: str, limit):
 OHLCV_FIELDS = ["datetime", "open", "high", "low", "close", "volume", "hold"]
 # build func
 def fetch_sina_ohlcv(symbols: dict[str, str], period: int = 30):
+    if ak is None:
+        raise ImportError("akshare is not installed")
     frames = []
     for sym, name in symbols.items():
         raw_df = ak.futures_zh_min_sina(symbol=sym, period=period)
@@ -169,6 +174,8 @@ def fetch_sina_ohlcv(symbols: dict[str, str], period: int = 30):
 # Dce curve function
 def build_dce_curve(products: list[str], years: range, months: list[int]) -> pd.DataFrame:
     import time
+    if ak is None:                # otherwise every contract would be silently 'skipped'
+        raise ImportError("akshare is not installed")
     all_contracts = []
     for prod in products:
         for year in years:
