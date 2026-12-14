@@ -8,6 +8,10 @@ record as the old dashboard's "l" key).
 
   fast  = the anchored fair value (memory 1.5 sessions)       context: |gap| vs the previous 20 sessions
   slow  = the locked rule's K20 Kalman fair value              context: |gap| vs the previous 20 sessions
+  ATR   = the next-hour, time-of-day ATR (the bean card's, on ZW): DISPLAY ONLY, the rule does not use it
+          Need = the gap at z = entry z (the rule's own entry level), Ratio = |gap| / Need = |z| / entry z,
+          Vol %ile = |gap| / ATR vs the previous 20 sessions (2026-12-14 look: ATR filters / stops / targets do not
+          suit wheat, so they are information only)
   beans = price only (LSE has no meal / oil, so no crush fair value live)
 """
 import io
@@ -16,8 +20,10 @@ from contextlib import redirect_stdout
 from dataclasses import replace
 
 import numpy as np
+import pandas as pd
 
 from core_quant.terminal.cards import SignalCard, StrategyDetail, gap_context
+from strategies.bean_divergence.triggers import time_of_day_profile
 from strategies.wheat_corn_lag.anchored_rule import anchored_gap
 from strategies.wheat_corn_lag.forward import LEGS
 from strategies.wheat_corn_lag.kalman_rule import TICK_CENTS, make_kalman_evaluator
@@ -37,8 +43,18 @@ def working_word(a: dict) -> str:
                       + (f" -> {r['action_now'].upper()} at next open" if r["action_now"] else "") for r in open_)
 
 
+def next_hour_atr_c(bars: pd.DataFrame, profile_sessions: int = 12, regime_hours: int = 16) -> pd.Series:
+    """Expected range (cents) of ZW in the hour after each 15-min bar, known at its close: the normal range of that
+    hour at this time of day (EWMA over previous days) x how busy the market has been vs normal (the bean card's ATR)."""
+    hour = 4
+    high, low, before = bars["W_high"].rolling(hour).max(), bars["W_low"].rolling(hour).min(), bars["W"].shift(hour)
+    hourly = np.maximum(high, before) - np.minimum(low, before)
+    regime = (hourly / time_of_day_profile(hourly, profile_sessions)).ewm(span=regime_hours * hour, min_periods=hour).mean()
+    return time_of_day_profile(hourly.shift(-hour), profile_sessions) * regime
+
+
 def gap_histories() -> dict:
-    """The fast and slow gap in cents on every live bar (the same functions the engine uses)."""
+    """The fast and slow gap in cents on every live bar (the same functions the engine uses), and the ATR (cents)."""
     cfg = load()
     live_cfg = replace(cfg, **{field: live_file for field, (_, live_file) in LEGS.items()})
     with redirect_stdout(io.StringIO()):
@@ -46,7 +62,7 @@ def gap_histories() -> dict:
     price = bars["W"]
     fast = price - price * np.exp(-anchored_gap(bars, cfg.anchored_rule))
     slow = features[f"kgap_{cfg.kalman_rule.memory_sessions}s"] * price
-    return {"fast": fast, "slow": slow}
+    return {"fast": fast, "slow": slow, "atr": next_hour_atr_c(bars)}
 
 
 def holding_word(sides: list[str], no_signal_word: str) -> str:
@@ -82,13 +98,21 @@ def wheat_cards(state: dict | None = None, histories: dict | None = None) -> lis
     a, locked, beans, corn = state["anchored"], state["locked"], state.get("beans", {}), state.get("corn", {})
     as_of = state["last_bar_end_utc"][:16]
     perf = a["performance"]
+    atr = histories["atr"].dropna()
+    atr_now = float(atr.iloc[-1]) if len(atr) else None
+    # the gap at z = entry z: z is the gap over its 20-session scale, so |gap / z| x entry z
+    need = abs(a["gap_c"] / a["z"]) * a["entry_z"] / TICK_CENTS if a["z"] and a["gap_c"] is not None else None
     fast = SignalCard(
         "Wheat", ANCHORED, "fast", a["wheat"], a["fair_value"], a["gap_c"], TICK_CENTS,
         gap_context(histories["fast"], CONTEXT_BARS), anchored_signal_word(a), as_of, instrument="ZW front",
         note=f"z {a['z']:+.2f}" if a["z"] is not None else "z n/a (roll / warm-up)",
         extra={"Open Positions": len(a["positions"]), "Working Rule (Shadow)": working_word(a),
                "Forward Performance": f"{perf['trades']} closed, {perf.get('net_per_trade_c', float('nan')):+.2f} c net per trade "
-                          f"(expected {a['expected']['net_per_trade_c']:+.2f})"})
+                          f"(expected {a['expected']['net_per_trade_c']:+.2f})",
+               "Next-Hour ATR": f"{atr_now:.2f} c ({atr_now / TICK_CENTS:.0f} ticks); gap = {abs(a['gap_c']) / atr_now:.1f} ATR"
+                               if atr_now and a["gap_c"] is not None else "n/a",
+               "Need / Ratio": f"gap at z {a['entry_z']:.1f}; Ratio = |z| / {a['entry_z']:.1f} (display: rule unchanged)"},
+        need_ticks=need, vol_context=gap_context(histories["fast"] / histories["atr"], CONTEXT_BARS))
     slow_gap = locked["gap_c"]
     slow = SignalCard(
         "Wheat", LOCKED, "slow", a["wheat"], a["wheat"] - slow_gap if slow_gap is not None else None, slow_gap,
