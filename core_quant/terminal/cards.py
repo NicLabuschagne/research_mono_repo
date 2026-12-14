@@ -21,21 +21,48 @@ class SignalCard:
     gap: float | None              # value - fair value, market units (+ = rich)
     tick: float                    # one tick in market units, so the gap can be shown in ticks
     context: float | None          # how unusual |gap| is: percentile vs the recent window (0..1)
-    signal: str                    # "LONG", "SHORT", "flat", "not tradable", "no model"
+    signal: str                    # "LONG", "SHORT", "flat", "not tradable", "no model", "in development"
     as_of: str                     # time of the last bar the card was computed on (UTC)
     instrument: str = ""           # what price / fair value / gap refer to: "ZW front", "ZW H27-K27", ...
     note: str = ""
     extra: dict = field(default_factory=dict)      # strategy-specific lines for the Strategies view
+    # vol-unit card fields (optional; "-" on the grid when a strategy does not set them)
+    need_ticks: float | None = None                # minimum |gap| to act on, ticks (e.g. max(9, 0.5 x ATR))
+    vol_context: float | None = None               # percentile (0..1) of |gap| / ATR vs the recent window
+    stop_price: float | None = None                # protective stop for a position taken now
+    stop_ticks: float | None = None
+    target_price: float | None = None
+    target_ticks: float | None = None
 
     @property
     def gap_ticks(self) -> float | None:
         return None if self.gap is None else self.gap / self.tick
 
+    @property
+    def ratio(self) -> float | None:
+        """|gap| / the level needed to act: >= 1 = big enough."""
+        return None if self.gap is None or not self.need_ticks else abs(self.gap_ticks) / self.need_ticks
+
+
+def bucket(percentile: float) -> str:
+    """Card label of a 0-100 percentile: '.' below 70, D8 70-80, D9 80-90, D10 90-99, X top 1%."""
+    if percentile is None or np.isnan(percentile):
+        return "-"
+    if percentile >= 99:
+        return "X"
+    if percentile >= 90:
+        return "D10"
+    if percentile >= 80:
+        return "D9"
+    if percentile >= 70:
+        return "D8"
+    return "."
+
 
 @dataclass
 class StrategyDetail:
-    """What a strategy shows on the History / Tear sheet tabs. Raw values; the screen formats them
-    (a column whose name ends in ' c' is shown signed and coloured)."""
+    """What a strategy shows on the Trade Blotter / Performance tabs. Raw values; the screen formats them
+    (a column whose name ends in '(c)' is shown signed and coloured)."""
     strategy: str
     history_columns: list[str]
     history_rows: list[list]

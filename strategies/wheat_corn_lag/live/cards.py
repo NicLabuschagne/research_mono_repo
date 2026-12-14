@@ -24,8 +24,8 @@ from strategies.wheat_corn_lag.kalman_rule import TICK_CENTS, make_kalman_evalua
 from strategies.wheat_corn_lag.live.engine import ACTIONS_FILE, CONTEXT_BARS, STATE_FILE, now_utc
 from strategies.wheat_corn_lag.strategy import load
 
-ANCHORED, LOCKED = "Wheat-corn anchored", "Wheat-corn locked K20"
-WORKING = "Wheat-corn anchored · working (shadow)"
+ANCHORED, LOCKED = "Wheat/Corn RV · Anchored", "Wheat/Corn RV · Kalman K20 (Locked)"
+WORKING = "Wheat/Corn RV · Anchored, Working (Shadow)"
 
 
 def working_word(a: dict) -> str:
@@ -85,23 +85,23 @@ def wheat_cards(state: dict | None = None, histories: dict | None = None) -> lis
     fast = SignalCard(
         "Wheat", ANCHORED, "fast", a["wheat"], a["fair_value"], a["gap_c"], TICK_CENTS,
         gap_context(histories["fast"], CONTEXT_BARS), anchored_signal_word(a), as_of, instrument="ZW front",
-        note=f"z {a['z']:+.2f}" if a["z"] is not None else "z - (roll window / warm-up)",
-        extra={"open positions": len(a["positions"]), "working (shadow)": working_word(a),
-               "forward": f"{perf['trades']} closed, net {perf.get('net_per_trade_c', float('nan')):+.2f} c a trade "
+        note=f"z {a['z']:+.2f}" if a["z"] is not None else "z n/a (roll / warm-up)",
+        extra={"Open Positions": len(a["positions"]), "Working Rule (Shadow)": working_word(a),
+               "Forward Performance": f"{perf['trades']} closed, {perf.get('net_per_trade_c', float('nan')):+.2f} c net per trade "
                           f"(expected {a['expected']['net_per_trade_c']:+.2f})"})
     slow_gap = locked["gap_c"]
     slow = SignalCard(
         "Wheat", LOCKED, "slow", a["wheat"], a["wheat"] - slow_gap if slow_gap is not None else None, slow_gap,
         TICK_CENTS, gap_context(histories["slow"], CONTEXT_BARS), locked_signal_word(locked), as_of, instrument="ZW front",
-        note=f"s {locked['signal_s']:+.2f}" if locked["signal_s"] is not None else "s - (roll window / warm-up)",
-        extra={"open positions": locked["open"],
-               "forward": f"{locked['trades']} closed, net {(locked['net_per_trade_c'] or float('nan')):+.2f} c a trade"})
-    bean = SignalCard("Beans", "Crush fair value", "fast", beans.get("price"), None, None, 0.25, None, "no model",
+        note=f"s {locked['signal_s']:+.2f}" if locked["signal_s"] is not None else "s n/a (roll / warm-up)",
+        extra={"Open Positions": locked["open"],
+               "Forward Performance": f"{locked['trades']} closed, {(locked['net_per_trade_c'] or float('nan')):+.2f} c net per trade"})
+    bean = SignalCard("Beans", "Live Price (LSE)", "-", beans.get("price"), None, None, 0.25, None, "no model",
                       (beans.get("bar_utc") or "")[:16].replace("T", " "), instrument="ZS front",
-                      note="price only (no live meal / oil feed)")
-    corn_card = SignalCard("Corn", "Corn fair value", "fast", corn.get("price"), None, None, 0.25, None, "no model",
+                      note="Price only: no meal/oil")
+    corn_card = SignalCard("Corn", "Corn Fair Value", "fast", corn.get("price"), None, None, 0.25, None, "no model",
                            (corn.get("bar_utc") or "")[:16].replace("T", " "), instrument="ZC front",
-                           note="price only (CORN.F from LSE)")
+                           note="Price only: CORN.F (LSE)")
     return [fast, slow, bean, corn_card]
 
 
@@ -112,41 +112,43 @@ def wheat_details(state: dict | None = None) -> list[StrategyDetail]:
     perf, expected = a["performance"], a["expected"]
     anchored = StrategyDetail(
         ANCHORED,
-        ["entry (UTC)", "side", "entry #", "z", "ctx", "price", "exit (UTC)", "exit", "net c", "MFE c", "MAE c", "pos MAE c", "slow"],
-        [[r["entry_time"][:16], r["side"], r["entry_number"], r["z_at_signal"], r.get("ctx"), r["entry_price"],
+        ["Entry (UTC)", "Side", "Entry #", "Z-Score", "Gap %ile", "Entry Px", "Exit (UTC)", "Exit Reason", "Net (c)", "MFE (c)",
+         "MAE (c)", "Position MAE (c)", "Slow Model"],
+        [[r["entry_time"][:16], r["side"].upper(), r["entry_number"], r["z_at_signal"], r.get("ctx"), r["entry_price"],
           r["exit_time"][:16], r["exit_reason"], r["net_c"], r.get("mfe_c"), r.get("mae_c"), r.get("position_mae_c"),
-          "agree" if r["slow_agrees"] else "disagree"] for r in a["history"]],
-        [("closed trades", perf["trades"], "-"), ("trades a week", perf["per_week"], expected["per_week"]),
-         ("net per trade c", perf.get("net_per_trade_c"), expected["net_per_trade_c"]),
-         ("win rate", perf.get("hit_rate"), expected["hit_rate"]),
-         ("average winner c", perf.get("avg_winner_c"), expected["avg_winner_c"]),
-         ("average loser c", perf.get("avg_loser_c"), expected["avg_loser_c"]),
-         ("share exiting at fair value", perf.get("share_fair_value"), expected["share_fair_value"]),
-         ("net total c", perf["net_c_total"], "-"), ("max drawdown c", perf["max_dd_c"], "dev. worst -170 over 5 years")],
+          "Agrees" if r["slow_agrees"] else "Disagrees"] for r in a["history"]],
+        [("Closed Trades", perf["trades"], "-"), ("Trades per Week", perf["per_week"], expected["per_week"]),
+         ("Net per Trade (c)", perf.get("net_per_trade_c"), expected["net_per_trade_c"]),
+         ("Win Rate", perf.get("hit_rate"), expected["hit_rate"]),
+         ("Average Winner (c)", perf.get("avg_winner_c"), expected["avg_winner_c"]),
+         ("Average Loser (c)", perf.get("avg_loser_c"), expected["avg_loser_c"]),
+         ("Exits at Fair Value", perf.get("share_fair_value"), expected["share_fair_value"]),
+         ("Net Total (c)", perf["net_c_total"], "-"), ("Max Drawdown (c)", perf["max_dd_c"], "-170 (5y development worst)")],
         perf["equity"], str(STATE_FILE.parent / "equity.png"))
     closed = sorted((r for r in locked["history"] if r["exit_time"]), key=lambda r: r["exit_time"])
     locked_detail = StrategyDetail(
         LOCKED,
-        ["entry (UTC)", "side", "price", "exit (UTC)", "exit", "net c"],
-        [[r["entry_time"][:16], r["side"], r["entry_price"], r["exit_time"][:16], r["exit_reason"], r["net_c"]]
+        ["Entry (UTC)", "Side", "Entry Px", "Exit (UTC)", "Exit Reason", "Net (c)"],
+        [[r["entry_time"][:16], r["side"].upper(), r["entry_price"], r["exit_time"][:16], r["exit_reason"], r["net_c"]]
          for r in sorted(locked["history"], key=lambda r: r["entry_time"], reverse=True)],
-        [("closed trades", locked["trades"], "-"), ("open", locked["open"], "-"),
-         ("net per trade c", locked["net_per_trade_c"], "-"), ("net total c", locked["net_c_total"], "-")],
+        [("Closed Trades", locked["trades"], "-"), ("Open Positions", locked["open"], "-"),
+         ("Net per Trade (c)", locked["net_per_trade_c"], "-"), ("Net Total (c)", locked["net_c_total"], "-")],
         list(np.cumsum([r["net_c"] for r in closed])))
     rows = a.get("working", {}).get("positions", [])
     closed_rows = sorted((r for r in rows if r["status"] == "closed"), key=lambda r: r["start"])
     worst = lambda key: min((r[key] for r in closed_rows), default=None)
     working = StrategyDetail(
         WORKING,
-        ["start (UTC)", "side", "entries", "status", "held net c", "worked net c", "held MAE c", "worked MAE c", "fills", "now"],
-        [[r["start"][:16], r["side"], r["entries"], r["status"], r["hold_net_c"], r["work_net_c"], r["hold_mae_c"],
+        ["Start (UTC)", "Side", "Entries", "Status", "Held Net (c)", "Worked Net (c)", "Held MAE (c)", "Worked MAE (c)", "Fills",
+         "Current"],
+        [[r["start"][:16], r["side"].upper(), r["entries"], r["status"].capitalize(), r["hold_net_c"], r["work_net_c"], r["hold_mae_c"],
           r["work_mae_c"], r["trips"], (f"{r['lots_now']} lots" + (f", {r['action_now']}" if r["action_now"] else "")) if r["status"] == "open" else ""]
          for r in rows],
-        [("rule", a.get("working", {}).get("rule", "-"), "-"), ("closed positions", len(closed_rows), "-"),
-         ("held net total c", sum(r["hold_net_c"] for r in closed_rows), "-"),
-         ("worked net total c", sum(r["work_net_c"] for r in closed_rows), "-"),
-         ("held worst MAE c", worst("hold_mae_c"), "-"), ("worked worst MAE c", worst("work_mae_c"), "-"),
-         ("Sharpe, development", 1.71, "held 1.56")],
+        [("Rule", a.get("working", {}).get("rule", "-"), "-"), ("Closed Positions", len(closed_rows), "-"),
+         ("Held Net Total (c)", sum(r["hold_net_c"] for r in closed_rows), "-"),
+         ("Worked Net Total (c)", sum(r["work_net_c"] for r in closed_rows), "-"),
+         ("Held Worst MAE (c)", worst("hold_mae_c"), "-"), ("Worked Worst MAE (c)", worst("work_mae_c"), "-"),
+         ("Sharpe (Development)", 1.71, "1.56 (held)")],
         list(np.cumsum([r["work_net_c"] for r in closed_rows])))
     return [anchored, locked_detail, working]
 
