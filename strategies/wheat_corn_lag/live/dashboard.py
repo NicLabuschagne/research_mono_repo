@@ -45,8 +45,8 @@ class LogAction(ModalScreen[str]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
-            yield Label("What would you do now? (Enter to save, Esc to cancel)")
-            yield Input(placeholder="e.g. would exit long #1 here, price touched fair value")
+            yield Label("LOG TRADE DECISION   Enter: save   Esc: cancel")
+            yield Input(placeholder="e.g. Exit long #1 here: price at fair value")
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         self.dismiss(event.value)
