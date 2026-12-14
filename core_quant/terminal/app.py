@@ -21,23 +21,25 @@ import pandas as pd
 from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import VerticalScroll
+from textual.containers import Horizontal, VerticalScroll
 from textual.theme import Theme
 from textual.widgets import DataTable, Footer, Markdown, OptionList, Sparkline, Static, TabbedContent, TabPane
 
-from core_quant.terminal.cards import SignalCard, bucket
+from core_quant.terminal.cards import SignalCard, bucket, risk_metrics
 from strategies.wheat_corn_lag.live import engine
 
 POLL_MINUTES = 5
-GREEN, RED, WARN, MUTED = "#00d75f", "#ff433d", "#ffff00", "#9a9a9a"
-AMBER, BAR = "#ffa028", "#7a1f00"          # labels / headers, and the market header bar
+STALE_HOURS = 24                                   # an As Of older than this is shown red (e.g. a research file)
+# grid look (Deephaven-like): charcoal panels, grey headers, white numbers, green / red only where it means something
+GREEN, RED, WARN, MUTED = "#9fde6f", "#f95d84", "#fcd65c", "#929192"
+ACCENT, TEXT, BG, PANEL, HEADER, LINE = "#5ccfe6", "#e8e8e6", "#1a171a", "#211e21", "#2d2a2e", "#3d3a3e"
 
-BLOOMBERG = Theme(
-    name="desk", dark=True, primary=AMBER, secondary=AMBER, accent=AMBER, foreground="#ffffff",
-    background="#000000", surface="#000000", panel="#1c1c1c", success=GREEN, warning=WARN, error=RED,
-    variables={"footer-background": "#1c1c1c", "footer-description-foreground": AMBER, "scrollbar": "#3a3a3a", "scrollbar-background": "#000000", "scrollbar": "#3a3a3a", "scrollbar-background": "#000000",
-               "footer-key-foreground": "#000000", "footer-key-background": "#ffd700",
-               "block-cursor-foreground": "#000000", "block-cursor-background": AMBER})
+GRID = Theme(
+    name="grid", dark=True, primary=ACCENT, secondary=ACCENT, accent=ACCENT, foreground=TEXT,
+    background=BG, surface=BG, panel=HEADER, success=GREEN, warning=WARN, error=RED,
+    variables={"footer-background": PANEL, "footer-description-foreground": MUTED, "scrollbar": LINE,
+               "scrollbar-background": BG, "footer-key-foreground": ACCENT, "footer-key-background": PANEL,
+               "block-cursor-foreground": BG, "block-cursor-background": ACCENT})
 
 
 def curve_placeholders() -> list[SignalCard]:
@@ -89,7 +91,7 @@ def cell(column: str, value) -> str:
     if column == "Gap %ile":                              # a 0..1 share, shown as on the Markets grid
         return f"{value * 100:.0f}"
     if isinstance(value, float):
-        return f"{value:.0%}" if column in ("Win Rate", "Exits at Fair Value") else f"{value:.2f}"
+        return f"{value:.0%}" if column in ("Win Rate", "Exits at Fair Value") else f"{value:,.2f}"
     return str(value)
 
 
@@ -131,17 +133,26 @@ def level_text(price, ticks) -> str:
     return f"[{MUTED}]-[/]" if price is None or pd.isna(price) else f"{price:.2f} ({ticks:.0f})"
 
 
+def as_of_text(as_of: str) -> str:
+    """MM-DD HH:MM, red when older than STALE_HOURS (so a stale card is obvious without a comment)."""
+    try:
+        old = pd.Timestamp.now(tz="UTC") - pd.Timestamp(as_of, tz="UTC") > pd.Timedelta(hours=STALE_HOURS)
+    except ValueError:
+        return f"[{MUTED}]{as_of}[/]"
+    return f"[{RED if old else MUTED}]{as_of[5:16]}[/]"
+
+
 def row(card: SignalCard, first: str) -> tuple:
-    return (first, card.instrument, card.line.capitalize(), fmt(card.price, "{:.2f}"), fmt(card.fair_value, "{:.2f}"),
-            signed(card.gap, "{:+.2f}"), signed(card.gap_ticks, "{:+.0f}"), fmt(card.need_ticks, "{:.0f}"),
+    return (first, card.instrument, fmt(card.price, "{:.2f}"), fmt(card.fair_value, "{:.2f}"),
+            signed(card.gap_ticks, "{:+.0f}"), fmt(card.need_ticks, "{:.0f}"),
             ratio_text(card), context_text(card.context), context_text(card.vol_context), signal_text(card),
             level_text(card.stop_price, card.stop_ticks or 0), level_text(card.target_price, card.target_ticks or 0),
-            card.as_of[5:16] if len(card.as_of) >= 16 else card.as_of, card.note)
+            as_of_text(card.as_of))
 
 
-COLUMNS = ("Strategy", "Instrument", "Model", "Last", "Fair Value", "Rich/Cheap", "Ticks", "Need", "Ratio", "20d %ile",
-           "Vol %ile", "Signal", "Stop (t)", "Target (t)", "As Of (UTC)", "Comment")
-NUMBERS = {"Last", "Fair Value", "Rich/Cheap", "Ticks", "Need", "Ratio", "20d %ile", "Vol %ile", "Stop (t)", "Target (t)"}
+COLUMNS = ("Strategy", "Instrument", "Last", "Model", "Ticks", "Need", "Ratio", "20d %ile",
+           "Vol %ile", "Signal", "Stop (t)", "Target (t)", "Timestamp")
+NUMBERS = {"Last", "Model", "Ticks", "Need", "Ratio", "20d %ile", "Vol %ile", "Stop (t)", "Target (t)"}
 
 
 def fill_table(table: DataTable, columns, rows: list, numbers: set, pad: str = "") -> None:
@@ -157,24 +168,29 @@ def fill_table(table: DataTable, columns, rows: list, numbers: set, pad: str = "
 class Terminal(App):
     TITLE = "Commodity RV Monitor"
     CSS = """
-    #status { height: 1; padding: 0 1; color: $text-muted; }
-    Screen { overflow: hidden; }
+    Screen { overflow: hidden; background: $background; }
+    #status { height: 1; padding: 0 1; background: #211e21; color: #929192; }
     TabbedContent, ContentSwitcher, TabPane { height: 1fr; }
-    Screen { overflow: hidden; }
-    TabbedContent, ContentSwitcher, TabPane { height: 1fr; }
-    Tabs { height: 1; background: #7a1f00; }
-    Tab { color: $primary; }
-    Tab.-active { background: $primary; color: #000000; text-style: bold; }
-    Underline { display: none; }
-    TabPane { padding: 0; }
-    .group { border: solid #5a5a5a; border-title-color: $primary; height: auto; padding: 0; margin: 0; }
-    DataTable { height: auto; }
+    Tabs { height: 2; background: #211e21; }
+    Tab { color: #929192; padding: 0 2; }
+    Tab:hover { color: #e8e8e6; }
+    Tab.-active { color: #e8e8e6; text-style: bold; }
+    Underline > .underline--bar { color: $primary; background: #3d3a3e; }
+    TabPane { padding: 0 1; }
+    .group { border: round #3d3a3e; border-title-color: #929192; border-title-style: bold; background: #211e21;
+             height: auto; padding: 0; margin: 1 0 0 0; }
+    .row { height: auto; }
+    .row > .group { width: 1fr; margin-right: 1; }
+    DataTable { height: auto; background: #211e21; }
     DataTable:focus { background-tint: transparent; }
-    DataTable > .datatable--header { background: $panel; color: $primary; }
-    DataTable > .datatable--even-row { background: #101010; }
-    .lines { height: auto; padding: 0 1; }
-    Sparkline { height: 4; margin: 0 1; }
-    #dialog { width: 80; height: 8; border: solid $primary; background: #000000; padding: 1; }
+    DataTable > .datatable--header { background: #2d2a2e; color: #929192; text-style: none; }
+    DataTable > .datatable--even-row { background: #1d1a1d; }
+    DataTable > .datatable--odd-row { background: #211e21; }
+    .lines { height: auto; padding: 0 1; color: #929192; }
+    Sparkline { height: 4; margin: 0 1 1 1; }
+    Sparkline > .sparkline--max-color { color: #9fde6f; }
+    Sparkline > .sparkline--min-color { color: #3d3a3e; }
+    #dialog { width: 80; height: 8; border: round $primary; background: #211e21; padding: 1; }
     LogAction { align: center middle; }
     """
     BINDINGS = [Binding("r", "refresh", "Refresh"), Binding("l", "log_action", "Log Decision"),
@@ -193,26 +209,26 @@ class Terminal(App):
     def compose(self) -> ComposeResult:
         yield Static("Loading signals ...", id="status")
         with TabbedContent(initial="markets"):
-            with TabPane("1) Markets", id="markets"):
+            with TabPane("Markets", id="markets"):
                 yield VerticalScroll(id="markets_body")
-            with TabPane("2) Strategies", id="strategies"):
+            with TabPane("Strategies", id="strategies"):
                 yield VerticalScroll(id="strategies_body")
-            with TabPane("3) Trade Blotter", id="history"):
+            with TabPane("Trade Blotter", id="history"):
                 yield VerticalScroll(id="history_body")
-            with TabPane("4) Performance", id="tearsheet"):
+            with TabPane("Performance", id="tearsheet"):
                 yield VerticalScroll(id="tearsheet_body")
-            with TabPane("5) Decision Journal", id="mylog"):
+            with TabPane("Decision Journal", id="mylog"):
                 yield DataTable(id="mylog_table", zebra_stripes=True, cursor_type="none")
-            with TabPane("6) Charts", id="charts"):
+            with TabPane("Charts", id="charts"):
                 yield OptionList(*chart_producers(), id="chart_list")
-            with TabPane("7) Research Notes", id="notes"):
+            with TabPane("Research Notes", id="notes"):
                 with VerticalScroll():
                     yield Markdown(notes_text(), id="notes_md")
         yield Footer(show_command_palette=False)
 
     def on_mount(self) -> None:
-        self.register_theme(BLOOMBERG)
-        self.theme = BLOOMBERG.name
+        self.register_theme(GRID)
+        self.theme = GRID.name
         self.action_refresh()
         self.set_interval(POLL_MINUTES * 60, self.action_refresh)
 
@@ -255,14 +271,14 @@ class Terminal(App):
         elif self.last_poll_error:
             status = f"[{RED}]● DATA ERROR: {self.last_poll_error}[/]"
         else:
-            status = f"[{GREEN}]● DATA OK[/]  Refresh every {POLL_MINUTES} min"
-        self.query_one("#status", Static).update(f"[b {AMBER}]COMMODITY RV MONITOR[/]  │  {status}  │  {len(cards)} signals  │  Last update {now:%H:%M} UTC{problems}")
+            status = f"[{GREEN}]●[/] [{MUTED}]live · every {POLL_MINUTES} min[/]"
+        self.query_one("#status", Static).update(f"[b {TEXT}]Commodity RV Monitor[/]   {status}   [{MUTED}]{len(cards)} signals · updated {now:%H:%M} UTC[/]{problems}")
         by_market, by_strategy = defaultdict(list), defaultdict(list)
         for card in cards:
             by_market[card.market].append(card)
             by_strategy[card.strategy].append(card)
         await self.launchpad(by_market)
-        await self.fill("#strategies_body", by_strategy, first=lambda c: c.market, lines=True)
+        await self.fill("#strategies_body", by_strategy, first=lambda c: c.market)
 
     async def launchpad(self, by_market: dict) -> None:
         """Markets: ONE dense grid, a header row per market, one row per signal (like a Bloomberg monitor)."""
@@ -273,27 +289,22 @@ class Terminal(App):
         fill_table(table, COLUMNS, [], NUMBERS, pad=" ")
         for market, group in by_market.items():
             # justify="left" makes the text, and so its background, fill the whole cell
-            bar = [f" {market.upper()} "] + [" "] * (len(COLUMNS) - 1)
-            table.add_row(*[Text(text, style=f"bold white on {BAR}", justify="left") for text in bar])
+            bar = [f" {market} "] + [" "] * (len(COLUMNS) - 1)
+            table.add_row(*[Text(text, style=f"bold {ACCENT} on {HEADER}", justify="left") for text in bar])
             for card in group:
-                values = row(card, f"[{AMBER}]{card.strategy}[/]")
+                values = row(card, card.strategy)
                 table.add_row(*[Text.from_markup(f" {value} ", justify="right" if column in NUMBERS else "left")
                                 for column, value in zip(COLUMNS, values)])
         await body.mount(table)
 
-    async def fill(self, body_id: str, groups: dict, first, lines: bool) -> None:
+    async def fill(self, body_id: str, groups: dict, first) -> None:
         body = self.query_one(body_id, VerticalScroll)
         await body.remove_children()
         for name, group in groups.items():
             table = DataTable(zebra_stripes=True, cursor_type="none")
-            fill_table(table, ("Market", *COLUMNS[1:]), [row(card, f"[{AMBER}]{first(card)}[/]") for card in group], NUMBERS)
-            children = [table]
-            if lines:
-                extra = {key: value for card in group for key, value in card.extra.items()}
-                if extra:
-                    children.append(Static("\n".join(f"[{AMBER}]{key}:[/] {value}" for key, value in extra.items()), classes="lines"))
-            panel = VerticalScroll(*children, classes="group")
-            panel.border_title = name.upper()
+            fill_table(table, ("Market", *COLUMNS[1:]), [row(card, first(card)) for card in group], NUMBERS)
+            panel = VerticalScroll(table, classes="group")
+            panel.border_title = name
             await body.mount(panel)
 
     async def show_details(self, details: list) -> None:
@@ -311,19 +322,25 @@ class Terminal(App):
             if not d.history_rows:
                 table.add_row(f"[{MUTED}]No trades[/]", *[""] * (len(d.history_columns) - 1))
             panel = VerticalScroll(table, classes="group")
-            panel.border_title = f"{d.strategy.upper()} · {len(d.history_rows)} Trades"
+            panel.border_title = f"{d.strategy} · {len(d.history_rows)} trades"
             await history.mount(panel)
 
-            sheet = DataTable(cursor_type="none")
+            sheet = DataTable(cursor_type="none", zebra_stripes=True)
             fill_table(sheet, ["Metric", "Forward", "Expected"],
-                       [[f"[{AMBER}]{measure}[/]", cell(measure, value), cell(measure, expected)]
+                       [[measure, cell(measure, value), cell(measure, expected)]
                         for measure, value, expected in d.tearsheet], {"Forward", "Expected"})
+            risk = DataTable(cursor_type="none", zebra_stripes=True)
+            fill_table(risk, ["Risk / Return", "Forward"], [[measure, cell(measure, value)] for measure, value in risk_metrics(d.closed)],
+                       {"Forward"})
+            left, right = VerticalScroll(sheet, classes="group"), VerticalScroll(risk, classes="group")
+            left.border_title, right.border_title = "vs expectation", "risk / return · realised at exit, daily"
             equity = d.equity or [0.0]
-            children = [sheet, Static(f"[{AMBER}]Equity Curve[/]  {len(d.equity)} closed trades  │  Cumulative net {cell('Net (c)', equity[-1])} c"
-                                      + ("  │  Press T for chart" if d.chart else ""), classes="lines"),
-                        Sparkline(equity)]
-            panel = VerticalScroll(*children, classes="group")
-            panel.border_title = d.strategy.upper()
+            curve = VerticalScroll(Static(f"{len(d.equity)} closed trades · cumulative {cell('Net (c)', equity[-1])} c"
+                                          + (" · T opens the chart" if d.chart else ""), classes="lines"),
+                                   Sparkline(equity), classes="group")
+            curve.border_title = "equity"
+            panel = VerticalScroll(Horizontal(left, right, classes="row"), curve, classes="group")
+            panel.border_title = d.strategy
             await tearsheet.mount(panel)
 
     def show_log(self) -> None:

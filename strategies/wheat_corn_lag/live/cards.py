@@ -7,7 +7,7 @@ live bar files for the context. Fetches nothing; the only write is log_action (t
 record as the old dashboard's "l" key).
 
   fast  = the anchored fair value (memory 1.5 sessions)       context: |gap| vs the previous 20 sessions
-  slow  = the locked rule's K20 Kalman fair value              context: |gap| vs the previous 20 sessions
+  (the locked K20 rule is no longer shown, 2026-12-14 trader: the engine still tracks it, the anchored rule uses it)
   ATR   = the next-hour, time-of-day ATR (the bean card's, on ZW): DISPLAY ONLY, the rule does not use it
           Need = the gap at z = entry z (the rule's own entry level), Ratio = |gap| / Need = |z| / entry z,
           Vol %ile = |gap| / ATR vs the previous 20 sessions (2026-12-14 look: ATR filters / stops / targets do not
@@ -30,7 +30,7 @@ from strategies.wheat_corn_lag.kalman_rule import TICK_CENTS, make_kalman_evalua
 from strategies.wheat_corn_lag.live.engine import ACTIONS_FILE, CONTEXT_BARS, STATE_FILE, now_utc
 from strategies.wheat_corn_lag.strategy import load
 
-ANCHORED, LOCKED = "Wheat/Corn RV · Anchored", "Wheat/Corn RV · Kalman K20 (Locked)"
+ANCHORED = "Wheat/Corn RV · Anchored"
 WORKING = "Wheat/Corn RV · Anchored, Working (Shadow)"
 
 
@@ -54,15 +54,14 @@ def next_hour_atr_c(bars: pd.DataFrame, profile_sessions: int = 12, regime_hours
 
 
 def gap_histories() -> dict:
-    """The fast and slow gap in cents on every live bar (the same functions the engine uses), and the ATR (cents)."""
+    """The fast gap in cents on every live bar (the same functions the engine uses), and the ATR (cents)."""
     cfg = load()
     live_cfg = replace(cfg, **{field: live_file for field, (_, live_file) in LEGS.items()})
     with redirect_stdout(io.StringIO()):
         _, _, bars, features = make_kalman_evaluator(live_cfg, include_holdout=True)
     price = bars["W"]
     fast = price - price * np.exp(-anchored_gap(bars, cfg.anchored_rule))
-    slow = features[f"kgap_{cfg.kalman_rule.memory_sessions}s"] * price
-    return {"fast": fast, "slow": slow, "atr": next_hour_atr_c(bars)}
+    return {"fast": fast, "atr": next_hour_atr_c(bars)}
 
 
 def holding_word(sides: list[str], no_signal_word: str) -> str:
@@ -84,18 +83,10 @@ def anchored_signal_word(a: dict) -> str:
     return holding_word([p["side"] for p in a["positions"]], no_signal)
 
 
-def locked_signal_word(locked: dict) -> str:
-    s = locked["signal_s"]
-    if s is not None and (s >= locked["long_above"] or s <= locked["short_below"]):
-        return "LONG" if s >= locked["long_above"] else "SHORT"
-    open_sides = [r["side"] for r in locked["history"] if r["exit_reason"] == "open"]
-    return holding_word(open_sides, "flat" if s is not None else "not tradable")
-
-
 def wheat_cards(state: dict | None = None, histories: dict | None = None) -> list[SignalCard]:
     state = state or json.loads(STATE_FILE.read_text())
     histories = histories if histories is not None else gap_histories()
-    a, locked, beans, corn = state["anchored"], state["locked"], state.get("beans", {}), state.get("corn", {})
+    a, beans, corn = state["anchored"], state.get("beans", {}), state.get("corn", {})
     as_of = state["last_bar_end_utc"][:16]
     perf = a["performance"]
     atr = histories["atr"].dropna()
@@ -113,26 +104,19 @@ def wheat_cards(state: dict | None = None, histories: dict | None = None) -> lis
                                if atr_now and a["gap_c"] is not None else "n/a",
                "Need / Ratio": f"gap at z {a['entry_z']:.1f}; Ratio = |z| / {a['entry_z']:.1f} (display: rule unchanged)"},
         need_ticks=need, vol_context=gap_context(histories["fast"] / histories["atr"], CONTEXT_BARS))
-    slow_gap = locked["gap_c"]
-    slow = SignalCard(
-        "Wheat", LOCKED, "slow", a["wheat"], a["wheat"] - slow_gap if slow_gap is not None else None, slow_gap,
-        TICK_CENTS, gap_context(histories["slow"], CONTEXT_BARS), locked_signal_word(locked), as_of, instrument="ZW front",
-        note=f"s {locked['signal_s']:+.2f}" if locked["signal_s"] is not None else "s n/a (roll / warm-up)",
-        extra={"Open Positions": locked["open"],
-               "Forward Performance": f"{locked['trades']} closed, {(locked['net_per_trade_c'] or float('nan')):+.2f} c net per trade"})
     bean = SignalCard("Beans", "Live Price (LSE)", "-", beans.get("price"), None, None, 0.25, None, "no model",
                       (beans.get("bar_utc") or "")[:16].replace("T", " "), instrument="ZS front",
                       note="Price only: no meal/oil")
     corn_card = SignalCard("Corn", "Corn Fair Value", "fast", corn.get("price"), None, None, 0.25, None, "no model",
                            (corn.get("bar_utc") or "")[:16].replace("T", " "), instrument="ZC front",
                            note="Price only: CORN.F (LSE)")
-    return [fast, slow, bean, corn_card]
+    return [fast, bean, corn_card]
 
 
 def wheat_details(state: dict | None = None) -> list[StrategyDetail]:
-    """History, tear sheet and equity of both rules, as the old dashboard shows them."""
+    """History, tear sheet, equity and closed trades (for the risk metrics) of the anchored rule and its working shadow."""
     state = state or json.loads(STATE_FILE.read_text())
-    a, locked = state["anchored"], state["locked"]
+    a = state["anchored"]
     perf, expected = a["performance"], a["expected"]
     anchored = StrategyDetail(
         ANCHORED,
@@ -148,16 +132,8 @@ def wheat_details(state: dict | None = None) -> list[StrategyDetail]:
          ("Average Loser (c)", perf.get("avg_loser_c"), expected["avg_loser_c"]),
          ("Exits at Fair Value", perf.get("share_fair_value"), expected["share_fair_value"]),
          ("Net Total (c)", perf["net_c_total"], "-"), ("Max Drawdown (c)", perf["max_dd_c"], "-170 (5y development worst)")],
-        perf["equity"], str(STATE_FILE.parent / "equity.png"))
-    closed = sorted((r for r in locked["history"] if r["exit_time"]), key=lambda r: r["exit_time"])
-    locked_detail = StrategyDetail(
-        LOCKED,
-        ["Entry (UTC)", "Side", "Entry Px", "Exit (UTC)", "Exit Reason", "Net (c)"],
-        [[r["entry_time"][:16], r["side"].upper(), r["entry_price"], r["exit_time"][:16], r["exit_reason"], r["net_c"]]
-         for r in sorted(locked["history"], key=lambda r: r["entry_time"], reverse=True)],
-        [("Closed Trades", locked["trades"], "-"), ("Open Positions", locked["open"], "-"),
-         ("Net per Trade (c)", locked["net_per_trade_c"], "-"), ("Net Total (c)", locked["net_c_total"], "-")],
-        list(np.cumsum([r["net_c"] for r in closed])))
+        perf["equity"], str(STATE_FILE.parent / "equity.png"),
+        closed=sorted((r["exit_time"], r["net_c"]) for r in a["history"] if r.get("exit_time") and r["exit_reason"] != "open"))
     rows = a.get("working", {}).get("positions", [])
     closed_rows = sorted((r for r in rows if r["status"] == "closed"), key=lambda r: r["start"])
     worst = lambda key: min((r[key] for r in closed_rows), default=None)
@@ -173,8 +149,9 @@ def wheat_details(state: dict | None = None) -> list[StrategyDetail]:
          ("Worked Net Total (c)", sum(r["work_net_c"] for r in closed_rows), "-"),
          ("Held Worst MAE (c)", worst("hold_mae_c"), "-"), ("Worked Worst MAE (c)", worst("work_mae_c"), "-"),
          ("Sharpe (Development)", 1.71, "1.56 (held)")],
-        list(np.cumsum([r["work_net_c"] for r in closed_rows])))
-    return [anchored, locked_detail, working]
+        list(np.cumsum([r["work_net_c"] for r in closed_rows])),
+        closed=sorted((r["end"], r["work_net_c"]) for r in closed_rows))
+    return [anchored, working]
 
 
 # ---- my log: the same file and record as the old dashboard's "l" key, so both screens share one log
