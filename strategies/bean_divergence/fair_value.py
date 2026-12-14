@@ -5,6 +5,9 @@ Layer 1: the Kalman crush fair value of soybeans and the gap to it.
 
     fair value (log) = alpha + beta_meal x log ZM + beta_oil x log ZL     (Kalman filter, strategies/crush_strategy)
     gap              = (log ZS - fair value) x ZS price / 0.25            ZS ticks (1 tick = 0.25 c/bu, 4 ticks = 1 c)
+    speed            : BASELINE (2026-12-14) = the user's live NinjaTrader set-up: 15-min bars with the 5-min
+                       chart's per-bar drift, i.e. 3x slower in time than the original research (drift 0.0333
+                       per 15 min, not 0.1); z half-life 48 bars = 12 hours.
     live             : hedge from the bar before = the filter's one-step prediction error. The locked outright base.
     prior close      : hedge frozen at the previous session close. Trends within a session, jumps at each re-freeze.
     z                : gap / its own recent size (exponential RMS, 4-hour half-life, bars BEFORE t only). Not the
@@ -30,13 +33,23 @@ LEGS = ["ZS", "ZM", "ZL"]
 
 @dataclass(frozen=True)
 class ResearchConfig:
-    bar_minutes: int = 5
+    bar_minutes: int = 15
+    kalman_drift_per_15_minutes: float = 0.1 / 3
     z_half_life_bars: int = 48
     trigger_z: float = 1.645
     rearm_z: float = 0.6745
     cost_ticks: float = 1.0
     volume_bar_contracts: float = 458
     volume_bar_z_half_life: int = 192
+    atr_profile_sessions: int = 12
+    atr_regime_hours: int = 16
+    stop_atr_multiple: float = 1.0
+    stop_floor_ticks: float = 14.0
+    min_gap_ticks: float = 9.0
+    entry_atr_multiple: float = 0.5
+    rearm_share: float = 0.5
+    context_sessions: int = 20
+    target_atr_multiple: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -51,7 +64,7 @@ def load(path: Path = STRATEGY_DIR / "config.yaml") -> BeanConfig:
 
 
 def load_bars(cfg: BeanConfig) -> pd.DataFrame:
-    """5-minute ZS / ZM / ZL bars up to the holdout start (the holdout stays locked)."""
+    """ZS / ZM / ZL bars (cfg.research.bar_minutes) up to the holdout start (the holdout stays locked)."""
     bars = build_bars(ROOT / cfg.data_path, cfg.research.bar_minutes)
     return bars[bars["trading_date"] < pd.Timestamp(cfg.split.holdout_start)]
 
@@ -67,9 +80,10 @@ def half_label(trading_date: pd.Series) -> np.ndarray:
     return np.where(trading_date < pd.Timestamp("2023-01-01"), "2021-22", "2023-Nov24")
 
 
-def crush_hedge(bars: pd.DataFrame, live: bool, bar_minutes: int = 5) -> pd.DataFrame:
-    """alpha / beta_meal / beta_oil per bar: live (from the bar before) or frozen at the previous session close."""
-    states = run_kalman_filter(bars, bar_minutes)
+def crush_hedge(bars: pd.DataFrame, live: bool, bar_minutes: int = 5, drift_per_15_minutes: float = 0.1) -> pd.DataFrame:
+    """alpha / beta_meal / beta_oil per bar: live (from the bar before) or frozen at the previous session close.
+    The defaults are the ORIGINAL 5-min research speed; the baseline passes cfg.research's bar_minutes and drift."""
+    states = run_kalman_filter(bars, bar_minutes, drift_per_15_minutes)
     return states.shift(1) if live else freeze_at_previous_session_close(bars, states)
 
 
@@ -91,7 +105,8 @@ if __name__ == "__main__":
     bars = load_bars(cfg)
     in_dev = bars["trading_date"] >= pd.Timestamp(cfg.split.development_start)
     for name, live in [("prior close", False), ("live", True)]:
-        gap = crush_gap(bars, crush_hedge(bars, live, cfg.research.bar_minutes))
+        r = cfg.research
+        gap = crush_gap(bars, crush_hedge(bars, live, r.bar_minutes, r.kalman_drift_per_15_minutes))
         if live:                                     # self-check: the scale at bar i uses only bars before i
             i = len(gap) // 2
             altered = gap.copy()
@@ -99,5 +114,5 @@ if __name__ == "__main__":
             assert np.isclose(adaptive_scale(gap, 48).iloc[i], adaptive_scale(altered, 48).iloc[i])
             assert not np.isclose(adaptive_scale(gap, 48).iloc[i + 1], adaptive_scale(altered, 48).iloc[i + 1])
         g = gap[in_dev]
-        persistence = {f"{k * 5} min": round(g.autocorr(k), 2) for k in [1, 6, 12, 48]}
+        persistence = {f"{k * cfg.research.bar_minutes} min": round(g.autocorr(k), 2) for k in [1, 4, 16, 48]}
         print(f"{name:12s} typical size (std) {g.std():5.1f} ticks | correlation with itself after {persistence}")
