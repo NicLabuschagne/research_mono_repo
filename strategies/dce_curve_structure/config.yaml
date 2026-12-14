@@ -1,4 +1,4 @@
-data_path: data/processed/<file>.parquet
+data_path: data/raw/dce_futures_curves.parquet     # relative to the repo root
 
 split:
   development_start: 2020-01-01
@@ -6,7 +6,7 @@ split:
   holdout_end: null
 
 strategy:                 # selected params; every grid name must be a field of StrategyConfig
-  lookback: 20
+  lookback: 22            # Z score for signal normalizing
   threshold: 2.0
   cost_bps: 1.0           # stress, keep out of the grid
 
