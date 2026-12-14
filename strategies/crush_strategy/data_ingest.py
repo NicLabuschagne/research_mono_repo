@@ -108,7 +108,7 @@ def back_adjust(data: pd.DataFrame) -> pd.DataFrame:
         switch_gap = data[f"{leg}_gap_ret"].where(data[f"{leg}_switch"], 0.0).fillna(0.0)
         gaps_after_each_bar = switch_gap[::-1].cumsum()[::-1] - switch_gap
         factor = np.exp(gaps_after_each_bar)
-        for field in ["open", "close"]:
+        for field in ["open", "high", "low", "close"]:
             data[f"{leg}_adj_{field}"] = data[f"{leg}_{field}"] * factor
     return data
 
@@ -127,6 +127,8 @@ def resample_to_bars(data: pd.DataFrame, bar_minutes: int) -> pd.DataFrame:
     rules = {"bar_end": "last", "session_type": "first"}
     for leg in LEGS:
         rules[f"{leg}_adj_open"] = "first"
+        rules[f"{leg}_adj_high"] = "max"
+        rules[f"{leg}_adj_low"] = "min"
         rules[f"{leg}_adj_close"] = "last"
         rules[f"{leg}_ret"] = "sum"            # log returns add up across time
         rules[f"{leg}_volume"] = "sum"

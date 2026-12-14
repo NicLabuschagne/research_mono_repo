@@ -264,3 +264,76 @@ signal rebuilt on volume bars - Europe spread triggers halve and improve. Model 
 the size was reset to 458 (Jul - Dec 2020 mean): top half +0.99 (t 2.8), 2022 +1.41 / 2023-24 +0.73. Barrier grid a
 plateau; trees no better than logistic. Kept as `volume_bars.py` (shared `sigma_1h` / `hedge_cost_ticks` /
 `minute_data` moved into labels.py).
+
+## 2026-12-14: baseline = the slower 15-min NinjaTrader speed
+The user traded live on a 15-min NT chart, so the indicator's per-bar constants ran 3x slower in time than the
+research. Made that the baseline (fair_value.py / triggers.py / config.yaml; crush_strategy's run_kalman_filter got an
+optional drift argument, its own default unchanged at 0.1). Live gap sd 3.6 -> 5.9 ticks, 60-min autocorrelation
+0.05 -> 0.39, |z| crossings 47 -> 15 a week. Labels / outcomes / meta-model / volume bars / holdout not re-run.
+## 2026-12-14: on-screen stop distance (triggers.py stops)
+User's design: time-of-day normalised next-hour ATR (EWMA profile span 12 sessions x regime EWMA span 16 hourly bars),
+stop = max(1.5 x ATR, 14 ticks). Bars now carry adjusted highs / lows (crush_strategy/data_ingest.py). Development
+2021 - Nov 2024, live-gap triggers on the 15-min baseline. Descriptive only, no outcome measured.
+All triggers 13.5 a week, stop median 41 ticks; |gap| >= 9: 8.1 a week (US 5.2, Asia 1.8, Europe 1.1), stop median
+46 ticks ($577 a contract; p25 34, p75 59, p90 77), about 3.4x the gap (median 12.6 ticks). The 14-tick floor binds on
+~1% of triggers. Stop by session: Asia 32, Europe 47, US 50 ticks. Gap quartile edges (|gap| >= 9): 10.7 / 12.6 /
+16.1 ticks; stop rises only 40 -> 50 ticks from Q1 to Q4.
+## 2026-12-14: entry and stop in the same vol unit (triggers.py vol)
+User: the gap widens when ranges widen, so entry and stop should both be ATR multiples with tick floors. Median
+next-hour ATR on all development bars 17.6 ticks (Asia 12.5, Europe 16.2, US 28.2); corr(|gap|, ATR) 0.3. Entry set to
+|gap| >= max(0.5 x ATR, 9 ticks) (9 / 17.6), re-arm inside half of it: 5.7 events a week (US 3.0, Asia 2.0, Europe
+0.7), median gap 14.2 t; the floor sets the level 32% of the time. Gap back at fair value before the session ends 77%
+(Asia ~100%, Europe 87%, US 60%), median 105 min. Adverse move until then: median 9 t (0.46 ATR), p75 20 t, p90 36 t
+(1.5 ATR). Stop max(k x ATR, 14): k 0.75 -> 16 t (1.3x gap, 29% go through it first); 1.0 -> 22 t ($274, 1.6x gap,
+22%); 1.25 -> 27 t (2.0x, 16%); 1.5 -> 33 t (2.4x, 10%). Descriptive; no P&L, no target yet.
+## 2026-12-14: card context: 20d and Vol percentiles (triggers.py context)
+Stop set to max(round(1.0 x ATR), 14); entry max(9, round(0.5 x ATR)) unchanged. Display only, no rule change:
+20d = |gap| percentile vs the previous 20 sessions; Vol = |gap| / ATR percentile, same window; buckets . <70, D8, D9,
+D10 90-99, X top 1%. At the 1,135 development entries both medians are ~96-97 (correlation 0.36): 3.1 a week D10/D10,
+0.5 X/X, 0.4 20d-D10 with Vol-D9. On all bars only 33% of Vol-D10 bars (70% of X) clear the entry level, so the
+percentiles mainly add information on gaps BELOW the entry level (a stretch building) and on extremes.
+## 2026-12-14: old z triggers vs the new vol-unit gap entries (triggers.py compare)
+Signal statistics only (no costs, no P&L), development. Rule fixed before the run: D better when its mean 60-min
+forward move (ATR units) is higher in both halves AND adverse move per gap tick is lower, vs A and B.
+A old 5-min z: 40.9/wk, gap 5.6 t, FV 88%, adverse/gap 0.96, fwd60 +0.64 t (0.029 ATR, t 3.1), halves 0.035 / 0.021.
+B 15-min z: 13.2/wk, gap 10.1, FV 73%, 0.97, fwd60 +0.33 t (0.012, t 0.7). C = B with gap >= 9: 7.9/wk, fwd60 -0.00 ATR
+(worse than B: a fixed tick filter hurts). D NEW: 5.8/wk, gap 14.1, FV 77%, adverse/gap 0.66, fwd60 +0.92 t (0.029,
+t 1.1), fwd120 +1.60 t (0.052), halves 0.040 / 0.017. Hit rate ~50% for all (direction a coin flip; edge is in size).
+D vs B: BETTER on both. D vs A: NOT better on the rule (2023-24 half 0.017 vs 0.021); equal at 60 min per event,
+better at 120 min and on adverse per gap tick, 7x fewer and 2.5x larger signals. Weak statistically (t 1.1).
+## 2026-12-14: targets on the vol-unit entries (triggers.py targets) - none passes
+Fixed before the run: vol-unit entries, fill next open, stop max(14, round(1.0 ATR)) 1 tick worse, 1 tick cost, out
+at session end; targets T1 FV at signal, T2 80% to FV, T3 max(9, 0.5 ATR), T4 live FV touch (reference); pick =
+highest net per trade positive in both halves. Touch fills (ticks per trade, win rate, avg winner / loser):
+T1 -0.86 (56%, +13.4 / -19.3), T2 -0.87 (61%, +11.0 / -19.6), T3 -0.68 (62%, +10.7 / -19.5), T4 -0.46 (55%, +10.2 /
+-13.4). 1 tick through: -1.2 to -1.4. Negative in both halves for all; NONE qualifies. Gross of the 1-tick cost T3
++0.3, T4 +0.5. Europe T3 the only positive cell (+0.08). The two chart days were winners under T1 (+1, +16 t), as the
+user read them; over 1,100 trades the ~19-tick stops outweigh them. Same conclusion as 2026-11-18: mechanically
+(next-open entries) the signal does not pay its costs; the edge is the user's entry location.
+Stop width sweep (same day, scratchpad stop_sweep.py, understanding only): stops 0.5 / 0.75 / 1 / 1.5 / 2 / 3 ATR / none
+with T4 and T1. Net per trade stays -0.4 to -0.6 (T4) and -0.4 to -1.1 (T1) at every width: a looser stop raises the
+win rate but enlarges the average loser by the same amount (break-even win rate rises with it). Only the tail moves:
+worst trade T4 -48 t at 1 ATR vs -130 t with no stop (T1 -52 vs -194). The stop sets tail risk / size, not the edge.
+ATR-multiple targets (same day, scratchpad target_sweep.py, understanding only; stop 1.0 ATR, touch, next-open fill,
+1 tick cost): target max(9, round(k ATR)) from the fill. k 0.5: -0.68 t/trade (62% win, +10.7 / -19.5); 0.8: -0.44
+(55%, +15.2 / -19.4); 1.0: -0.21 (51%, +18.2 / -19.1, break-even 51%); 1.2: -0.20 (48%, +20.2 / -19.0). All negative
+in both halves; wider targets help (~+1 t gross at 1.0-1.2) but do not clear the 1-tick cost plus stop slippage.
+No time stop (same day, scratchpad no_time_stop.py, understanding only): hold across sessions until target or the 1.0
+ATR stop. Net per trade (session-end exit -> none): 0.5 ATR -0.68 -> -0.23; 0.8 -0.44 -> +0.33; 1.0 -0.21 -> +0.65
+(54% win, +22.9 / -25.1; halves +0.75 / +0.56); 1.2 -0.20 -> +0.73 (49%, +27.6 / -25.1; +0.68 / +0.78); FV at signal
+-0.86 -> -0.59; live FV -0.46 -> -0.22. Median hold 1.75-2.25 h, p90 10-12 h; stops gapped overnight ~1%; worst -65 t.
+First positive cells, but one of ~25 variants tried on the same development data today, t about 1 (sd ~24 t, ~1,100
+trades): a lead for forward / 2026 data, not a result.
+Stop x target grid (same day, scratchpad grid.py, understanding only; 1,114 trades; stops 0.5-2.0 ATR x targets
+0.5-2.0 ATR). Session-end exit: 34 of 36 cells negative, best +0.27 (t 0.3, second half negative). No time stop: a
+positive region at stop 1.0-1.5 x target 1.0-1.2 ATR, positive in both halves in every cell there (+0.65 to +1.35 t
+per trade, t 0.8-1.3); peak stop 1.5 / target 1.2 = +1.35 t (59% win, worst -96 t). Small targets (0.5 ATR) negative
+everywhere. No cell reaches t 2; 72 cells on data already used many times. Reading: the time exit is the dominant
+factor, then a target of about 1 ATR; the stop matters little inside 1.0-1.5. A region to track forward, not a pick.
+Half-life and time exits (same day, scratchpad half_life.py, understanding only). Gap AR(1) 0.771 per 15-min bar =
+40 min half-life; at the 1,114 entries the gap halves in median 45 min (p25 30, p75 75, p90 105), the same in every
+session. Time exits on stop 1.0-1.5 x target 1.0-1.2 ATR: 2 x half-life (90 min) -0.21 to +0.02 t per trade (57-76%
+of trades leave on time); day close -0.37 to +0.11; session close -0.26 to +0.10; none +0.65 to +1.35. The no-time-stop
+gain is almost all US entries carried past 13:20 (US +1.4 to +2.4 t with no time stop vs about -0.2 with a close; Asia
+about 0, Europe mixed). So the gap itself is done in under an hour; what pays is holding US-session dislocations
+overnight - a different, longer-horizon trade with overnight gap risk.

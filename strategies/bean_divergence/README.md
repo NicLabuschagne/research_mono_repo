@@ -172,6 +172,25 @@ not followed up.)
 
 ## Decisions
 
+- **SEMI-SYSTEMATIC BASELINE (2026-12-14, user):** the terminal card for the user's discretionary bean trading, all in
+  one vol unit (ATR = time-of-day normalised NEXT-hour range: 12-session profile x 16-hour regime, EWMA):
+  entry = |gap| >= max(9, round(0.5 x ATR)); stop = max(14, round(1.0 x ATR)); target = round(1.0 x ATR) from the
+  entry; NO time stop. Card also shows the 20d and Vol percentiles (|gap| and |gap| / ATR vs the previous 20 sessions,
+  number + bucket . / D8 / D9 / D10 / X). Code: `triggers.py` (`card_context`, `bean_cards` for the terminal).
+  Development evidence (RESEARCH_LOG 2026-12-14): vs the 15-min z triggers the entries are larger and better on every
+  signal statistic; mechanically (next-open fills, 1 tick cost) only stop 1.0-1.5 x target 1.0-1.2 ATR with no time
+  stop was positive (+0.65 t per trade at 1.0 / 1.0, t ~0.9, mostly US entries held overnight). A lead for forward
+  tracking and the one-time 2026 test, not a validated rule. Not live: LSE has no meal / oil.
+
+- **BASELINE SPEED (2026-12-14, user):** the fair value now matches the live NinjaTrader set-up the user actually
+  traded: **15-min bars** with the 5-min chart's per-bar constants, i.e. the Kalman runs **3x slower in time**
+  (drift 0.0333 per 15 min instead of 0.1) and the z half-life of 48 bars is **12 hours** (was 4). Config
+  `research.bar_minutes 15`, `kalman_drift_per_15_minutes 0.033333`. Development comparison (live gap): sd 3.6 ->
+  5.9 ticks, median |gap| 1.6 -> 2.5, p95 11.9 ticks; still correlated with itself at 60 min (0.39 vs 0.05);
+  |z| >= 1.645 crossings 47 -> 15 a week. Everything BELOW this line was measured at the old 5-min speed.
+  NOT migrated: labels.py / outcomes.py / meta_model.py / volume_bars.py / holdout.py still assume 5-min bars
+  (paused systematic stages; beans stay discretionary).
+
 - **Two books (target design, 2026-11-02):** (1) the **intraday book** - 5-min triggers traded in the outright,
   short holds, high frequency: the bread and butter (this README's current work); (2) a **multi-day book** on 1H
   where size is built - traded as the SPREAD, because the longer a position is held the less outright directional
