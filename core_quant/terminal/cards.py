@@ -69,6 +69,38 @@ class StrategyDetail:
     tearsheet: list[tuple]                          # (measure, forward value, expectation or "-")
     equity: list[float]                             # cumulative net, closed trades in order
     chart: str | None = None                        # a saved equity chart to open with 't'
+    closed: list = field(default_factory=list)      # (exit time UTC, net) per closed trade: feeds risk_metrics
+
+
+MIN_DOWN_DAYS = 5
+
+
+def risk_metrics(closed: list) -> list[tuple]:
+    """Risk / return of closed trades, P&L booked on the exit day (no mark-to-market), every weekday from the first
+    to the last exit counted (flat days = 0). Units are the trades' own (cents); ratios are annualised on 252 days."""
+    if not closed:
+        return []
+    trades = pd.DataFrame(closed, columns=["time", "net"])
+    day = pd.to_datetime(trades["time"], utc=True).dt.tz_convert(None).dt.normalize()
+    daily = trades["net"].groupby(day).sum()
+    daily = daily.reindex(pd.bdate_range(daily.index.min(), daily.index.max()), fill_value=0.0)
+    equity = daily.cumsum()
+    max_dd = float((equity - equity.cummax().clip(lower=0)).min())
+    per_year = daily.mean() * 252
+    downside = np.sqrt((daily.clip(upper=0) ** 2).mean())
+    wins, losses = trades.loc[trades["net"] > 0, "net"], trades.loc[trades["net"] < 0, "net"]
+    ok = len(daily) >= 2 and daily.std() > 0
+    few = (daily < 0).sum() < MIN_DOWN_DAYS            # Sortino / Calmar on a handful of losing days are noise
+    thin = f"n/a (< {MIN_DOWN_DAYS} down days)"
+    return [("Net Total (c)", float(trades["net"].sum())), ("Annualised Net (c)", float(per_year)),
+            ("Sharpe", float(daily.mean() / daily.std() * np.sqrt(252)) if ok else None),
+            ("Sortino", thin if few else float(daily.mean() / downside * np.sqrt(252))),
+            ("Calmar", thin if few else float(per_year / -max_dd)),
+            ("Max Drawdown, Daily (c)", max_dd), ("Profit Factor", float(wins.sum() / -losses.sum()) if len(losses) else None),
+            ("Win / Loss Size", float(wins.mean() / -losses.mean()) if len(wins) and len(losses) else None),
+            ("Best Trade (c)", float(trades["net"].max())), ("Worst Trade (c)", float(trades["net"].min())),
+            ("Best Day (c)", float(daily.max())), ("Worst Day (c)", float(daily.min())),
+            ("Days", f"{int((daily != 0).sum())} active of {len(daily)}")]
 
 
 def gap_context(gaps: pd.Series, window_bars: int) -> float | None:
@@ -149,4 +181,9 @@ if __name__ == "__main__":
     assert list(pos["mae_c"]) == [-7.0, -1.0] and list(pos["entries"]) == [2, 1] and list(pos.attrs["position_of"]) == [0, 0, 1]
     card = SignalCard("Wheat", "test", "fast", 600.0, 592.5, 7.5, 0.25, 0.9, "SHORT", "2026-11-18")
     assert card.gap_ticks == 30
+    # Mon +3, Tue -1 (2 trades), Wed flat, Thu +2: equity 3, 2, 2, 4 -> max DD -1, profit factor 6/2
+    m = dict(risk_metrics([("2026-12-07 10:00", 3.0), ("2026-12-08 10:00", -2.0), ("2026-12-08 15:00", 1.0),
+                           ("2026-12-10 10:00", 2.0)]))
+    assert m["Net Total (c)"] == 4.0 and m["Max Drawdown, Daily (c)"] == -1.0 and m["Profit Factor"] == 3.0
+    assert m["Days"] == "3 active of 4" and np.isclose(m["Annualised Net (c)"], 252.0)
     print("cards.py self-check OK")
