@@ -1,0 +1,31 @@
+# Bean fair value (Kalman crush) research. See README for the current state and decisions.
+data_path: data/raw/latest_df_backup.parquet     # same 1-minute ZS/ZM/ZL file as the crush strategy
+
+split:
+  development_start: 2021-01-01
+  holdout_start: 2024-12-01        # locked before any result was looked at
+  holdout_end: null
+
+research:
+  # BASELINE 2026-12-14 (user): the live NinjaTrader set-up, a 15-min chart running the 5-min per-bar constants.
+  # Same per-bar drift as before (0.1 x 5/15), so 3x slower in time. Was: bar_minutes 5, drift 0.1, 4-hour z.
+  bar_minutes: 15
+  kalman_drift_per_15_minutes: 0.033333
+  z_half_life_bars: 48             # adaptive z: gap / its exponential RMS, 48 bars = 12 hours on 15-min bars
+  trigger_z: 1.645                 # one trigger per move: the first bar with |z| >= this
+  rearm_z: 0.6745                  # the same side can fire again only after |z| is back inside this
+  cost_ticks: 1.0                  # ZS round trip
+  volume_bar_contracts: 458        # volume bars: mean ZS volume of a 5-min bar, Jul-Dec 2020 (before development)
+  volume_bar_z_half_life: 192      # volume-bar trigger z (bars); plateau 192-768, 192 the most balanced (2026-11-03)
+  # Stop on screen (2026-12-14, user's design): time-of-day normalised hourly ATR, EWMA, 1.5 x, floor 14 ticks.
+  atr_profile_sessions: 12         # EWMA span (sessions) of the hourly range at each time of day (user: 10-15)
+  atr_regime_hours: 16             # EWMA span (hourly bars) of how busy the market is vs that profile (user: 14-20)
+  stop_atr_multiple: 1.0          # 2026-12-14 user: 1.0 x ATR (was 1.5: stop 3.4x the gap); floor stays 14
+  stop_floor_ticks: 14
+  min_gap_ticks: 9                 # gaps the user would act on; smaller ones are not shown as tradable
+  entry_atr_multiple: 0.5          # entry = max(0.5 x ATR, 9 ticks): 9 / the median next-hour ATR (17.6 ticks, dev)
+  context_sessions: 20             # 20d and Vol percentiles: rank vs the previous 20 sessions (display only)
+  # BASELINE exits (2026-12-14, user): target round(1.0 x ATR) from the entry, NO time stop (hold to target or stop).
+  # Development grid: the only positive block was stop 1.0-1.5 x target 1.0-1.2 ATR with no time stop (t <= 1.3).
+  target_atr_multiple: 1.0
+  rearm_share: 0.5                 # a side re-arms once |gap| is back inside half the entry level

@@ -38,8 +38,10 @@ def design_matrix(bars: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
     return y, X
 
 
-def run_kalman_filter(bars: pd.DataFrame, bar_minutes: int) -> pd.DataFrame:
-    """Filtered state (alpha, beta_meal, beta_oil) after each bar."""
+def run_kalman_filter(bars: pd.DataFrame, bar_minutes: int,
+                      drift_per_15_minutes: float = DRIFT_TO_NOISE_PER_15_MINUTES) -> pd.DataFrame:
+    """Filtered state (alpha, beta_meal, beta_oil) after each bar. drift_per_15_minutes sets the speed (default: the
+    crush strategy's hand-set 0.1)."""
     y, X = design_matrix(bars)
 
     # warm-up: plain OLS on the first days sets the starting state and the noise level R
@@ -49,7 +51,7 @@ def run_kalman_filter(bars: pd.DataFrame, bar_minutes: int) -> pd.DataFrame:
     observation_noise = np.var(y[warm] - X[warm] @ state)
 
     # Q chosen so the fitted value drifts by drift_to_noise * R per bar for a typical x
-    drift_to_noise = DRIFT_TO_NOISE_PER_15_MINUTES * bar_minutes / 15
+    drift_to_noise = drift_per_15_minutes * bar_minutes / 15
     typical_xx = np.mean(np.sum(X[warm] ** 2, axis=1))
     process_noise = drift_to_noise * observation_noise / typical_xx * np.eye(3)
 
