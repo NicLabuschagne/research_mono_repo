@@ -12,7 +12,8 @@ Commodity RV monitor: every strategy's signal cards on one screen, grouped two w
   Research Notes [7]  each strategy's notes file (markdown, re-read on refresh)
   Charts [6]      pick a chart, Enter opens it in the browser (candles + every anchored ledger entry / exit)
 
-It fetches fresh data from LSE and re-reads everything every POLL_MINUTES. The only write is "l" (my log).
+It fetches fresh data from LSE and re-reads everything every POLL_MINUTES. Writes: "l" (my log) and the bean
+forward ledger (strategies/bean_divergence/forward_ledger, append-only) on each refresh.
 Keys: r refresh · l log decision · t equity curve · 1-7 tabs · q quit
 """
 from collections import defaultdict
@@ -29,7 +30,7 @@ from core_quant.terminal.cards import SignalCard, bucket, risk_metrics
 from strategies.wheat_corn_lag.live import engine
 
 POLL_MINUTES = 5
-STALE_HOURS = 24                                   # an As Of older than this is shown red (e.g. a research file)
+STALE_MINUTES = 30                                 # a Timestamp this many TRADING minutes old is shown red
 # grid look (Deephaven-like): charcoal panels, grey headers, white numbers, green / red only where it means something
 GREEN, RED, WARN, MUTED = "#9fde6f", "#f95d84", "#fcd65c", "#929192"
 ACCENT, TEXT, BG, PANEL, HEADER, LINE = "#5ccfe6", "#e8e8e6", "#1a171a", "#211e21", "#2d2a2e", "#3d3a3e"
@@ -58,8 +59,9 @@ def producers() -> list:
 
 def detail_producers() -> list:
     """Each entry returns a list of StrategyDetail (Trade Blotter / Performance tabs)."""
+    from strategies.bean_divergence.ledger import bean_details
     from strategies.wheat_corn_lag.live.cards import wheat_details
-    return [wheat_details]
+    return [wheat_details, bean_details]
 
 
 def chart_producers() -> dict:
@@ -86,11 +88,13 @@ def cell(column: str, value) -> str:
     """A Trade Blotter / Performance value: '-' if missing, columns ending in '(c)' signed and coloured, floats to 2 dp."""
     if value is None or (isinstance(value, float) and pd.isna(value)) or value == "":
         return f"[{MUTED}]-[/]"
-    if column.endswith("(c)") and isinstance(value, (int, float)):
+    if column.endswith(("(c)", "(t)")) and isinstance(value, (int, float)):
         return signed(value, "{:+.1f}")
     if column == "Gap %ile":                              # a 0..1 share, shown as on the Markets grid
         return f"{value * 100:.0f}"
     if isinstance(value, float):
+        if column == "Net $":
+            return signed(value, "{:+,.0f}")
         return f"{value:.0%}" if column in ("Win Rate", "Exits at Fair Value") else f"{value:,.2f}"
     return str(value)
 
@@ -122,6 +126,20 @@ def context_text(share: float | None) -> str:
     return f"[{colour}]{share * 100:.0f} {bucket(share * 100)}[/]"
 
 
+def day_text(day_pct: float | None) -> str:
+    """Price in today's range in the signal's direction; red at the wrong end (<= 20: the products drove the gap)."""
+    if day_pct is None or pd.isna(day_pct):
+        return f"[{MUTED}]-[/]"
+    return f"[{RED}]{day_pct:.0f}[/]" if day_pct <= 20 else f"{day_pct:.0f}"
+
+
+def driver_text(driver: str | None) -> str:
+    """Crush-led gaps (the lagging-leg setup) in green; the rest plain."""
+    if not driver or driver == "-":
+        return f"[{MUTED}]-[/]"
+    return f"[b {GREEN}]{driver}[/]" if driver == "Crush" else driver
+
+
 def ratio_text(card: SignalCard) -> str:
     """|gap| / need: bold when big enough to act on."""
     if card.ratio is None:
@@ -133,10 +151,28 @@ def level_text(price, ticks) -> str:
     return f"[{MUTED}]-[/]" if price is None or pd.isna(price) else f"{price:.2f} ({ticks:.0f})"
 
 
+def grain_open(t: pd.DatetimeIndex) -> pd.Series:
+    """CBOT grain hours, Chicago time: Sun-Fri 19:00 - 07:45 next morning, Mon-Fri 08:30 - 13:20.
+    shortcut: exchange holidays count as open, so a card can turn red on a holiday; add a holiday list if it bothers."""
+    ct = t.tz_convert("America/Chicago")
+    minute, day = ct.hour * 60 + ct.minute, ct.dayofweek                       # Monday = 0, Sunday = 6
+    evening = (minute >= 19 * 60) & ((day <= 3) | (day == 6))                  # Sun-Thu evenings
+    night = (minute < 7 * 60 + 45) & (day <= 4)                                # Mon-Fri early mornings
+    day_session = (minute >= 8 * 60 + 30) & (minute < 13 * 60 + 20) & (day <= 4)
+    return pd.Series(evening | night | day_session, index=t)
+
+
+def is_stale(as_of: pd.Timestamp, now: pd.Timestamp) -> bool:
+    """More than STALE_MINUTES of market-open time since the last bar (a closed market or weekend does not count)."""
+    if now - as_of > pd.Timedelta(days=4):                                     # any 4 days contain trading hours
+        return True
+    return int(grain_open(pd.date_range(as_of, now, freq="1min", inclusive="right")).sum()) > STALE_MINUTES
+
+
 def as_of_text(as_of: str) -> str:
-    """MM-DD HH:MM, red when older than STALE_HOURS (so a stale card is obvious without a comment)."""
+    """MM-DD HH:MM, red when stale (so a frozen feed, e.g. NinjaTrader closed, is obvious without a comment)."""
     try:
-        old = pd.Timestamp.now(tz="UTC") - pd.Timestamp(as_of, tz="UTC") > pd.Timedelta(hours=STALE_HOURS)
+        old = is_stale(pd.Timestamp(as_of, tz="UTC"), pd.Timestamp.now(tz="UTC"))
     except ValueError:
         return f"[{MUTED}]{as_of}[/]"
     return f"[{RED if old else MUTED}]{as_of[5:16]}[/]"
@@ -145,14 +181,16 @@ def as_of_text(as_of: str) -> str:
 def row(card: SignalCard, first: str) -> tuple:
     return (first, card.instrument, fmt(card.price, "{:.2f}"), fmt(card.fair_value, "{:.2f}"),
             signed(card.gap_ticks, "{:+.0f}"), fmt(card.need_ticks, "{:.0f}"),
-            ratio_text(card), context_text(card.context), context_text(card.vol_context), signal_text(card),
+            ratio_text(card), context_text(card.context), context_text(card.vol_context), day_text(card.day_pct),
+            driver_text(card.driver),
+            signal_text(card),
             level_text(card.stop_price, card.stop_ticks or 0), level_text(card.target_price, card.target_ticks or 0),
-            as_of_text(card.as_of))
+            fmt(card.spread_stop_ticks, "{:.1f}"), as_of_text(card.as_of))
 
 
 COLUMNS = ("Strategy", "Instrument", "Last", "Model", "Ticks", "Need", "Ratio", "20d %ile",
-           "Vol %ile", "Signal", "Stop (t)", "Target (t)", "Timestamp")
-NUMBERS = {"Last", "Model", "Ticks", "Need", "Ratio", "20d %ile", "Vol %ile", "Stop (t)", "Target (t)"}
+           "Vol %ile", "Day %", "Driver", "Signal", "Stop (t)", "Target (t)", "Spr Stop (t)", "Timestamp")
+NUMBERS = {"Last", "Model", "Ticks", "Need", "Ratio", "20d %ile", "Vol %ile", "Day %", "Stop (t)", "Target (t)", "Spr Stop (t)"}
 
 
 def fill_table(table: DataTable, columns, rows: list, numbers: set, pad: str = "") -> None:
@@ -330,12 +368,12 @@ class Terminal(App):
                        [[measure, cell(measure, value), cell(measure, expected)]
                         for measure, value, expected in d.tearsheet], {"Forward", "Expected"})
             risk = DataTable(cursor_type="none", zebra_stripes=True)
-            fill_table(risk, ["Risk / Return", "Forward"], [[measure, cell(measure, value)] for measure, value in risk_metrics(d.closed)],
+            fill_table(risk, ["Risk / Return", "Forward"], [[measure, cell(measure, value)] for measure, value in risk_metrics(d.closed, d.unit)],
                        {"Forward"})
             left, right = VerticalScroll(sheet, classes="group"), VerticalScroll(risk, classes="group")
             left.border_title, right.border_title = "vs expectation", "risk / return · realised at exit, daily"
             equity = d.equity or [0.0]
-            curve = VerticalScroll(Static(f"{len(d.equity)} closed trades · cumulative {cell('Net (c)', equity[-1])} c"
+            curve = VerticalScroll(Static(f"{len(d.equity)} closed trades · cumulative {cell(f'Net ({d.unit})', equity[-1])} {d.unit}"
                                           + (" · T opens the chart" if d.chart else ""), classes="lines"),
                                    Sparkline(equity), classes="group")
             curve.border_title = "equity"
@@ -394,4 +432,9 @@ class Terminal(App):
 
 
 if __name__ == "__main__":
+    # self-check of the stale rule (Chicago times): open minutes count, breaks / nights / weekends do not
+    ct = lambda text: pd.Timestamp(text, tz="America/Chicago").tz_convert("UTC")
+    assert not is_stale(ct("2026-12-15 10:00"), ct("2026-12-15 10:25")) and is_stale(ct("2026-12-15 10:00"), ct("2026-12-15 10:35"))
+    assert not is_stale(ct("2026-12-15 13:19"), ct("2026-12-15 18:59")) and is_stale(ct("2026-12-15 13:19"), ct("2026-12-15 19:45"))
+    assert not is_stale(ct("2026-12-18 13:19"), ct("2026-12-20 18:00")) and is_stale(ct("2026-12-18 13:19"), ct("2026-12-20 19:40"))
     Terminal().run()
