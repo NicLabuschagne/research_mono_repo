@@ -29,10 +29,13 @@ class SignalCard:
     # vol-unit card fields (optional; "-" on the grid when a strategy does not set them)
     need_ticks: float | None = None                # minimum |gap| to act on, ticks (e.g. max(9, 0.5 x ATR))
     vol_context: float | None = None               # percentile (0..1) of |gap| / ATR vs the recent window
+    day_pct: float | None = None                   # 0-100: price in today's range, in the signal's direction (100 = a short at the high)
+    driver: str | None = None                      # what opened the gap over the last hour: Crush / Beans / Diverging
     stop_price: float | None = None                # protective stop for a position taken now
     stop_ticks: float | None = None
     target_price: float | None = None
     target_ticks: float | None = None
+    spread_stop_ticks: float | None = None         # beans: get out when the frozen-hedge spread is this far against
 
     @property
     def gap_ticks(self) -> float | None:
@@ -41,7 +44,7 @@ class SignalCard:
     @property
     def ratio(self) -> float | None:
         """|gap| / the level needed to act: >= 1 = big enough."""
-        return None if self.gap is None or not self.need_ticks else abs(self.gap_ticks) / self.need_ticks
+        return None if self.gap is None or not self.need_ticks or pd.isna(self.need_ticks) else abs(self.gap_ticks) / self.need_ticks
 
 
 def bucket(percentile: float) -> str:
@@ -70,12 +73,13 @@ class StrategyDetail:
     equity: list[float]                             # cumulative net, closed trades in order
     chart: str | None = None                        # a saved equity chart to open with 't'
     closed: list = field(default_factory=list)      # (exit time UTC, net) per closed trade: feeds risk_metrics
+    unit: str = "c"                                 # unit of net: "c" cents (wheat), "t" ticks (beans)
 
 
 MIN_DOWN_DAYS = 5
 
 
-def risk_metrics(closed: list) -> list[tuple]:
+def risk_metrics(closed: list, unit: str = "c") -> list[tuple]:
     """Risk / return of closed trades, P&L booked on the exit day (no mark-to-market), every weekday from the first
     to the last exit counted (flat days = 0). Units are the trades' own (cents); ratios are annualised on 252 days."""
     if not closed:
@@ -92,14 +96,15 @@ def risk_metrics(closed: list) -> list[tuple]:
     ok = len(daily) >= 2 and daily.std() > 0
     few = (daily < 0).sum() < MIN_DOWN_DAYS            # Sortino / Calmar on a handful of losing days are noise
     thin = f"n/a (< {MIN_DOWN_DAYS} down days)"
-    return [("Net Total (c)", float(trades["net"].sum())), ("Annualised Net (c)", float(per_year)),
+    u = f"({unit})"
+    return [(f"Net Total {u}", float(trades["net"].sum())), (f"Annualised Net {u}", float(per_year)),
             ("Sharpe", float(daily.mean() / daily.std() * np.sqrt(252)) if ok else None),
             ("Sortino", thin if few else float(daily.mean() / downside * np.sqrt(252))),
             ("Calmar", thin if few else float(per_year / -max_dd)),
-            ("Max Drawdown, Daily (c)", max_dd), ("Profit Factor", float(wins.sum() / -losses.sum()) if len(losses) else None),
+            (f"Max Drawdown, Daily {u}", max_dd), ("Profit Factor", float(wins.sum() / -losses.sum()) if len(losses) else None),
             ("Win / Loss Size", float(wins.mean() / -losses.mean()) if len(wins) and len(losses) else None),
-            ("Best Trade (c)", float(trades["net"].max())), ("Worst Trade (c)", float(trades["net"].min())),
-            ("Best Day (c)", float(daily.max())), ("Worst Day (c)", float(daily.min())),
+            (f"Best Trade {u}", float(trades["net"].max())), (f"Worst Trade {u}", float(trades["net"].min())),
+            (f"Best Day {u}", float(daily.max())), (f"Worst Day {u}", float(daily.min())),
             ("Days", f"{int((daily != 0).sum())} active of {len(daily)}")]
 
 

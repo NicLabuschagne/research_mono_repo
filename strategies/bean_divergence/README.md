@@ -172,6 +172,14 @@ not followed up.)
 
 ## Decisions
 
+- **FORWARD LEDGER (2026-12-15, user):** the baseline below is paper-traded live from 2026-12-15 on the NinjaTrader
+  feed (`ninja/BeanFeedExport.cs` -> `data/raw/ninja/beans_1min.csv`; Tradovate, 120 days loaded). `ledger.py`,
+  run on every terminal refresh, appends opened / closed rows to `forward_ledger/trades.csv` (never rewritten; only
+  bars after `checked_to.txt` can open trades). One contract per signal, signals may overlap; target floor 9 ticks as
+  in the development grid. Development expectation with the same code: 1,113 trades, 5.7 a week, +0.65 t net,
+  54% winners, +23.0 / -25.1 t average winner / loser. First trade: long 2026-12-15 01:15 UTC at 1251.00, stopped
+  02:29, -16 t. The user's own bean trades go in the Decision Journal; later: compare their fills with the ledger.
+
 - **SEMI-SYSTEMATIC BASELINE (2026-12-14, user):** the terminal card for the user's discretionary bean trading, all in
   one vol unit (ATR = time-of-day normalised NEXT-hour range: 12-session profile x 16-hour regime, EWMA):
   entry = |gap| >= max(9, round(0.5 x ATR)); stop = max(14, round(1.0 x ATR)); target = round(1.0 x ATR) from the

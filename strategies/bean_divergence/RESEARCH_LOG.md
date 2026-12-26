@@ -337,3 +337,284 @@ of trades leave on time); day close -0.37 to +0.11; session close -0.26 to +0.10
 gain is almost all US entries carried past 13:20 (US +1.4 to +2.4 t with no time stop vs about -0.2 with a close; Asia
 about 0, Europe mixed). So the gap itself is done in under an hour; what pays is holding US-session dislocations
 overnight - a different, longer-horizon trade with overnight gap risk.
+
+## 2026-12-15 - gap-close exit on the baseline (exit_study.py, pre-registered, development only)
+
+Question (trader): when fair value comes back to price while the trade sits near entry, should it exit instead of
+waiting for the ATR target / stop? Variants, no time stop in any: BASE (ATR stop / target), GAP (also exit at the next
+open once the live gap has closed), SCRATCH (that exit only if price is within 0.25 ATR of entry). Pass rule fixed
+before the run: paired per-trade difference > 0 in both halves and t >= 2.0.
+
+| 1,113 trades | net/trade | win | avg win / loss | worst | median hold |
+|---|---|---|---|---|---|
+| BASE | +0.65 t | 54% | +23.0 / -25.1 | -65 | 2.0 h |
+| GAP | +0.70 t | 53% | +15.9 / -16.4 | -52 | 1.5 h |
+| SCRATCH | +0.64 t | 51% | +17.7 / -16.9 | -52 | 1.5 h |
+
+VERDICT: both FAIL (GAP +0.05 t, t 0.11, 2023-Nov24 half -0.02; SCRATCH -0.01 t, t -0.02). The gap-close point carries
+no information about how the trade ends: the trades GAP exits early (49%) average +1.35 t under GAP and +1.24 t under
+BASE, which ended them 54% target / 46% stop - a coin flip. Ledger unchanged. Observation, NOT tested: GAP keeps the
+same expectancy with roughly a third smaller wins and losses (shorter holds), i.e. less risk per trade for the same
+edge; whether that is worth a forward shadow is a sizing question, to be decided before looking at any more data.
+Session split (evening +0.46, day -0.33 vs BASE) is post-hoc: not followed.
+
+## 2026-12-15 - one add on a deeper dislocation (add_study.py, pre-registered, development only)
+
+Question (trader): add one more contract, with its own ATR stop / target, when the gap goes deeper after the signal?
+FIRST = one trade per side at a time (991 trades, +0.66 t each); ADD = at most one add when the gap in the trade's
+direction reaches the first signal's |gap| + 0.5 ATR while the first is open. Pass rule fixed before the run: the add
+trades alone > 0 in both halves and t >= 2.0.
+
+VERDICT: FAIL, and nearly untestable: the add fired 11 times in 991 (1%): -4.68 t each, t -0.54. Why (descriptive,
+not a test): the signal close IS the deepest gap of the trade 71% of the time; median further deepening 0.00 ATR,
+p90 0.17, p95 0.29 (median gap at signal 0.63 ATR). The fair value moves with price after the signal (meal / oil
+follow), so losing trades lose on the whole complex moving, not on a widening gap: "price further against me" is not
+"a deeper dislocation" here. Ledger unchanged. Also seen: FIRST (no re-armed stacking) +0.66 t on 991 vs the ledger's
++0.65 t on 1,113 - the 122 stacked re-arms add trades at the same expectancy and more same-side clustering.
+
+## 2026-12-15 - winners vs losers at the signal (loss_themes.py, DESCRIPTIVE, development only)
+
+Trader's hypothesis: winners come at the day's fresh highs / lows, losers from signals in the middle of the day's range.
+Not supported. Winner and loser medians are the same on every feature (extremity 0.65 vs 0.69, day range so far 2.6 vs
+2.7 ATR, push into the signal 0.39 vs 0.38 ATR, gap / need 1.18 both); fresh extreme 42% of winners vs 45% of losers.
+By extremity in the trade's direction (1 = short at the day high): 0-20% -2.07 t (183 trades), 20-40% +4.97, 40-60%
++3.15, 60-80% +0.42, 80-95% -1.91, 95-100% +1.26 - the middle did better than the extremes, but the pattern is not
+monotonic and each bucket's standard error is ~2 t: mostly noise. Same for day-range and push quartiles
+(non-monotonic). The one cut consistent with earlier work: US-session signals +1.50 t (both halves > 0) vs Asia -0.31,
+Europe -0.12. Many cuts looked at: any of these is a lead to pre-register on unused data, not a filter.
+
+## 2026-12-15 - entry orders and intrabar signals (entry_study.py, intrabar_study.py, pre-registered, 1-minute replay)
+
+Both on development (Jan 2021 - Nov 2024), the baseline's stop / target / costs replayed on 1-minute data (stop before
+target inside a minute). MARKET (the ledger's entry) on 1-minute data: +0.76 t per trade (15-min replay +0.65).
+
+Limit entries resting 15 minutes, a miss = no trade, compared per signal with MARKET (pass: > 0 both halves, t >= 2):
+| | fills | per signal | vs MARKET | MARKET on the missed signals |
+|---|---|---|---|---|
+| limit at the open, 1 tick through | 84% | -0.56 t | -1.32 (t -4.60) | +7.84 t |
+| limit 1 tick better, touch | 84% | +0.47 t | -0.28 (t -0.79) | +7.84 t |
+| limit 1 tick better, 1 tick through | 73% | -0.05 t | -0.81 (t -1.94) | +6.38 t |
+All FAIL. Adverse selection: the 16-27% of signals that never trade back to the limit are the best trades (+6 to +8 t
+each at market); the better price on the filled ones does not make up for missing them. Market entries stay.
+
+Intrabar (the gap on every 1-minute close with the hedge / ATR of the last completed 15-min bar; self-check: equals the
+15-min gap at each bar's last minute): 1,895 trades, 9.6 a week, +0.26 t each, 2.5 t a week vs the 15-min close's
+1,114, 5.7 a week, +0.76 t, 4.3 t a week (2021-22: 0.4 vs 5.1 t a week; 2023-Nov24: 4.6 vs 3.4). FAIL (pass: more
+ticks a week AND at least the same net per trade in both halves). Minute spikes over the level that the 15-min close
+would not confirm are mostly noise; waiting for the close is a filter worth having.
+
+## 2026-12-15 - crush-led driver: grid, choice, ONE-TIME check on unused NinjaTrader data (crush_check.py)
+
+Driver = what opened the gap over the last 15-60 min: DIRECTION (beans flat / back, fair value away) vs SHARE (fair
+value's log return away from beans larger than beans' own move away). Development, wrong end (Day % <= 20) removed:
+crush-led beats the rest at 30-60 min under both (direction 30/45/60m: +2.26 / +1.68 / +4.96 t; share: +2.22 / +1.74 /
++2.37 t; the rest +0.5 to +1.0); 15 min no difference. Direction 60m (+4.96, the first look) is an outlier vs its
+neighbours. CHOSEN before the check: SHARE 60m (1.7 a week, +2.37 t, Sharpe 0.82 vs rest +0.51). gap_driver() and the
+card / ledger Driver column use it.
+
+ONE-TIME CHECK, NinjaTrader 15-min bars, signals 2026-09-01..2026-12-08 (no bean study had used them), wrong end out.
+Pass: CRUSH > 0 and > REST. Result: CRUSH 32 trades -4.12 t (44% win), REST 72 trades -7.22 t (36% win);
+CRUSH - REST +3.10 t (se 4.5). VERDICT: FAIL. The ordering held (crush-led less bad), but the whole baseline LOST in this
+window: all signals by month Sep -3.5, Oct -7.8, Nov -7.8, Dec (to 8th) -2.6 t per trade (131 trades, about -6 t vs
++0.65 expected: ~2.5-3 standard errors). Data checked: no unadjusted roll jumps in ZS / ZM / ZL inside the window
+(largest: ZL 27 / 31 Aug, before it; 27 Nov moved all three legs = market). Together with 2024 (Sharpe -0.37 on
+development) this points to the baseline's edge fading, not to a feed problem - to be confirmed.
+
+## 2026-12-15 - the baseline, run ONCE on 2024-12-02..2025-12-16 (baseline_2025.py)
+
+The research file's last year (earlier the holdout of a different, failed test; never used for this rule). Rule and
+fills exactly as the ledger. ALL SIGNALS: 238 trades, 4.4 a week, -4.18 t per trade (t -3.25), 46% winners,
+-$12,445 per contract, daily Sharpe -2.97, max drawdown -$12,814. By quarter: 2024-Q4 -5.4, 2025-Q1 +0.3, Q2 -8.5,
+Q3 -0.3, Q4 -7.0 t. The filters do not rescue it (descriptive): no wrong end -4.08 t; crush-led -4.14 t; rest -4.06 t.
+VERDICT: NEGATIVE. With 2024 (development Sharpe -0.37) and Sep-Dec 2026 on NinjaTrader (about -6 t per trade), the
+mechanical baseline has lost for two years running: its development edge (+0.65 t, t 0.85) was never significant,
+and it is not there now. The ledger keeps recording (it is the forward record) but the rule is NOT a trading rule.
+Open idea (trader, from other researchers): enter only once the gap has stopped widening (fair value vs price back to
+stationary, even on a micro scale), instead of on the first close over the level - the baseline enters while the gap
+is still building.
+
+## 2026-12-15 - wait for stationarity before entering (stationarity_study.py, pre-registered, 1-minute replay)
+
+The 15-min signal arms; the entry waits on the 1-minute gap. WAIT15 = no new extreme for 15 min; STAT30 / STAT60 =
+rolling ADF t < -2.86 AND lag-1 autocorrelation of d(gap) <= 0 over the last 30 / 60 minutes (same session). Give up
+if the gap falls below 0.75 x the level or the session ends (no trade). Pass: per-signal difference vs BASE > 0 in
+both development halves and t >= 2.
+
+Development (1,114 signals, BASE +0.76 t): WAIT15 fills 36% (median wait 15 min), per signal +0.30 (-0.46 vs BASE,
+t -0.64); STAT30 fills 38% (16 min), +0.31 (-0.45, t -0.65); STAT60 fills 21% (28 min), +0.09 (-0.66, t -0.89).
+All FAIL. The trades they do take enter better (+0.82 t vs BASE's -0.09 on the same signals, STAT30) but they skip
+the signals whose gap snaps back fast - BASE +1.27 t on those, the profitable ones in development.
+2024-12..2025-12 (reported regardless; BASE -3.98 t per signal): WAIT15 -2.95, STAT30 -1.55, STAT60 -0.58 per signal,
+but per FILLED trade still -6.9 / -3.5 / -2.8 t: waiting loses less only because it trades less. Entry timing does not
+restore the edge. Open structural question: the signal is a SPREAD (beans vs the crush hedge) but it is traded as
+OUTRIGHT beans, which only pays when beans move (exit_study: the gap often closes by fair value moving). Next
+diagnostic: does the gap itself still mean-revert in 2025 (spread P&L of the same signals), or is the signal dead?
+
+## 2026-12-15 - spread vs outright, same signals (spread_diagnostic.py, DIAGNOSTIC, gross of costs)
+
+Spread = beans against meal + oil in the Kalman elasticities frozen at the signal; entry every leg at the next open.
+Gross ZS ticks per signal (t-stat):
+| | 1 h | 4 h | 16 h |
+|---|---|---|---|
+| development outright | +0.82 (1.5) | +1.84 (1.8) | +1.54 (0.8) |
+| development SPREAD | +0.90 (3.2) | +1.40 (2.9) | +1.79 (2.0) |
+| 2025 outright | +0.82 (0.9) | -1.50 (-0.9) | -3.01 (-1.1) |
+| 2025 SPREAD | +0.99 (2.2) | +0.81 (0.9) | +1.41 (1.1) |
+| 2025 meal + oil leg | +0.17 | +2.31 (1.8) | +4.42 (2.1) |
+The signal is NOT dead: the gap still mean-reverts in 2025 (spread positive at every horizon, t 2.2 at 1 h), with
+half the outright's risk per signal (sd 7 vs 14 t at 1 h). What broke in 2025 is the outright: the gap closed by meal
+and oil catching up to beans (products leg +2.3 / +4.4 t at 4 / 16 h) while beans kept going - the outright loses
+exactly when the products do the reverting. Caveat: gross. A 3-leg spread costs about 2.3 ZS ticks a round trip at
+1 tick per leg (ZS $12.50 + ZM $10 + ZL $6 per contract, roughly 1:1:1 per ZS contract), more than the 1 h gross edge;
+it needs cheaper execution (legging passively, or the exchange-listed crush spread) or bigger entries to pay.
+
+## 2026-12-15 - spread backtest with costs, development only (spread_backtest.py) - FAIL
+
+Baseline signals traded as the spread (Kalman hedge frozen at the signal, every leg at the next open), barriers on
+15-min closes in SPREAD ATR units (1 h range of the gap, trailing 28 days). Cost 1 tick per leg = 2.32 ZS ticks.
+Pass: net per trade at full cost > 0 in both halves and t >= 2. 1,114 signals, 5.46 a week.
+Gap sizes: |gap| on any bar median 2.6 t, 90th pct 8.7; at the signals median 14.2 t = 2.1 spread ATRs. Spread ATR
+median 7.4 t vs outright ATR 21.8 t (the spread moves about a third as much). Gross 16 h edge does NOT grow with gap
+size (by bucket: +2.8 / +2.6 / +0.3 / +3.1 / +0.2 t, sd ~29) - bigger entries do not buy more edge.
+| net per trade (t) | gross | half cost | FULL cost | hit (full) | 2021-22 / 2023-Nov24 (full) | Sharpe (full) |
+|---|---|---|---|---|---|---|
+| ATR 1/1 | +1.44 (t 4.35) | +0.28 | -0.88 (t -2.7) | 55% | -0.04 / -1.70 | -1.27 |
+| TB16 | +1.45 (t 4.39) | +0.29 | -0.87 | 55% | -0.03 / -1.68 | -1.25 |
+| FAIR16 | +1.37 (t 4.39) | +0.21 | -0.95 | 51% | -0.19 / -1.68 | -1.43 |
+Median hold 1.25 h; the 16 h time barrier never fires (barriers are hit first). All FAIL. The spread is a real,
+statistically strong gross signal (Sharpe 2.0 gross) but each trade earns ~1.4 t against a 2.3 t cost: it needs total
+execution cost under ~1 t a round trip to be worth trading. Gross edge also weaker in 2023-Nov24 (+0.6) than 2021-22 (+2.3).
+
+## 2026-12-15 - spread winners vs losers (spread_themes.py, DESCRIPTIVE, development only)
+
+TB16 spread trades, net at full cost (-0.87 t, 1,114 trades). Winner / loser medians at the signal are alike (stretch
+2.0 vs 2.1 spread ATRs, gap 14.0 vs 14.3 t). What separates them (each bucket ~280 trades, se ~0.6 t):
+- spread volatility: quiet-spread quartile -2.56 t (both halves < 0, the worst cut), busy quartile +0.54 (both > 0).
+  Partly mechanical: the cost is a fixed 2.32 t while the barriers scale with the spread ATR (~5.9 t when quiet).
+- stretch (gap / spread ATR): Q1 -0.06 -> Q4 -1.94, worse as it grows, same order in both halves.
+- speed (last hour's gap build / spread ATR): slow build +0.25 -> fast build -1.52, same order in both halves.
+  Stretch and speed correlate 0.66 (one idea: a gap that blows out fast and far keeps going); quiet regime and
+  stretch only -0.42 - quiet stays bad across stretch buckets, stretch stays bad within busy. Best cells: busy spread +
+  slow build +1.77, busy + small stretch +1.05 (~120 trades each, se ~1 t).
+- crush-led -1.27 vs beans-led -0.55 (the opposite of the outright, where crush-led was the better group: when the
+  products open the gap their move tends to continue, which an outright beans trade wants and a spread does not).
+- US session -1.28 (the outright's best session), Asia -0.57, Europe -0.06. Friday -2.65, Sunday +1.17 (noise-sized).
+Outcome (after entry): stopped losers lose on BOTH legs (beans -5.7, products -3.9: the spread just widens); winners
+get 2/3 of their P&L from beans (+7.1 vs +3.4) - in development beans did the reverting; in 2025 the products did.
+Many cuts looked at; leads only (busy spread, slow / small gaps), to pre-register on unused data, not filters.
+
+## 2026-12-15 - spread-native signals, exits grid, no time barrier (spread_native.py, pre-registered) - FAIL
+
+Entry gap >= K x spread ATR (K 1.0 / 1.5, re-arm at half), stop / target in spread ATRs, no time barrier, 2.32 t cost.
+24 configurations (2 entries x [FAIR target with stop 1.0/1.5/2.0 + ATR stop 1.0/1.5/2.0 x target 0.5/1.0/1.5]);
+pass needed > 0 in both halves and t >= 3.0. K 1.0: 17.8 trades a week (gap median 8.8 t, 90th pct of |gap|);
+K 1.5: 8.6 a week (12.2 t, 95th pct). EVERY configuration negative at full cost (best K 1.5 ATR s2.0/t1.0: -0.54 t,
+t -1.8, hit 68%, Sharpe -0.83; 2021-22 +0.45, 2023-Nov24 -1.53). At half cost the best is +0.62 (t 2.05). Wider
+stops lose less; lower entries (K 1.0) are worse per trade and many more of them. FAIR exits no better than ATR.
+Net by gap percentile: only the top 1-5% of gaps get near break-even.
+Stopped trades: the gap reached fair value within 16 h after ~100% of stops, but holding them to fair value would
+have made -9.5 to -16 t (worse than the stop) - see the next entry for why.
+
+## 2026-12-15 - the gap closes mostly because the MODEL moves, not prices (ad-hoc check, development, K 1.5)
+
+1,761 signals held (no stop) until the gap first reaches fair value: the gap closed 16.4 t on average, but the
+frozen-hedge spread P&L was only +1.8 t - 89% of the "reversion" is the Kalman fair value walking to the price
+(adaptive alpha / betas), not the legs moving back. By how long the close took: < 1 h: gap -16.4, P&L +11.5 (mostly
+real); 1-2 h: +5.7; 2-3.25 h: -1.0; > 3.25 h: P&L -12.8 while the model walked 30 t. The tradable reversion is the
+first hour or so; after that "fair value" is the filter catching up. The gap's stationarity (and stats like the gap's
+half-life) overstate how much the actual spread mean-reverts. Any next design: a fair value that adapts slowly (or a
+frozen / fixed-ratio crush) for the target, and a short time limit chosen on this evidence, not on returns.
+
+## 2026-12-15 - slower fair value: are the gap's closes real? (fair_value_speed.py, DIAGNOSTIC, development)
+
+Kalman drift x 1 (live), 1/10, 1/100, 1/1000; signals gap >= 1.5 spread ATR; every signal held (no stop) until its
+gap reaches fair value (all did within 4 weeks), bucketed by how long that took (an OUTCOME, hindsight).
+| speed | signals/wk | median time to fair | spread P&L / gap closed | 1 h gross (t) | 4 h gross (t) | 16 h gross |
+|---|---|---|---|---|---|---|
+| live | 8.6 | 2.0 h | +1.8 / 13.8 (13% real) | +0.80 (3.0) | +1.74 (4.2) | +1.48 |
+| 1/10 | 11.1 | 4.5 h | +2.1 / 14.1 (15%) | +0.54 (2.5) | +1.12 (3.1) | +0.91 |
+| 1/100 | 12.4 | 9.8 h | +2.6 / 15.6 (16%) | +0.75 (3.9) | +1.22 (3.8) | +1.01 |
+| 1/1000 | 11.5 | 17.3 h | +2.4 / 21.8 (11%) | +0.56 (3.0) | +0.92 (2.9) | +0.79 |
+A slower fair value makes the FAST closes real: at 1/100 every close within 4 h (30% of signals) is price, not model
+(spread P&L +14.6 to +16.0 t on 12-13 t of gap; live: only closes < 1 h are real). But the slow closes still lose big
+(1/100: 16-80 h -19 t, the model walks 38 t), so overall only ~15% of the gap's closing is ever paid, at any speed,
+and the tradable per-signal edge at fixed horizons does NOT improve (live is best at 4 h). Slowing the fair value
+relabels which closes are real; it does not add edge. The money is in the fast reverters (1/100: closes < 4 h,
++15 t each, about 30% of signals) - the question becomes whether they can be told apart AT THE SIGNAL.
+
+## 2026-12-15 - can fast reverters be told apart at the signal? (fast_reverters.py, DIAGNOSTIC, development)
+
+Signals: slow gap (Kalman x 1/100) >= 1.5 spread ATR, 2,525 in development. FAST = slow gap at fair value within 4 h:
+31%. Trade view: spread, exit at fair or 4 h, no stop, 2.32 t cost: all -0.75 t (FAST +12.53, rest -6.79).
+FAST IS predictable: logistic regression trained on one half, scored on the other, AUC 0.67 / 0.66, FAST rate in the
+top 30% 41-45% vs 29-33%. Main inputs: SMALL stretch (by far), US / Europe session (Asia 16% FAST vs 38-44%), the live
+model agreeing. But the predicted-fast trades earn LESS (top 30% -2.14 / -0.58 t vs bottom 70% -0.87 / -0.16): the
+model mostly learns "small gaps close fast", and small gaps pay little when they do. Predicting fast != predicting P&L.
+What separated P&L in BOTH halves (quartiles, se ~0.8 t, descriptive):
+- live gap (the live Kalman's gap / its spread ATR) top quartile: +1.27 t (2021-22 +1.06, 2023-Nov24 +1.47); others
+  -0.7 to -2.1. Both the slow and the fast model call it dislocated.
+- spread ATR top quartile (busy spread): +1.05 (+1.16 / +0.73) - the same lead as spread_themes (busy spread).
+- older dislocations (gap already wide a day ago) and long-building gaps do worst (-1.4 to -1.9).
+Leads, after many cuts: "both models agree" and "busy spread". Next: one pre-registered rule with development
+cut-offs, run once on 2025.
+
+## 2026-12-15 - overlap of the two leads, then the spread rule ONCE on 2025 (spread_rule_2025.py) - NOT TESTABLE
+
+Overlap (development): LIVE (live gap >= 1.737 spread ATRs, Q4) and BUSY (spread ATR >= 7.885 t, Q4) are independent
+(24% of LIVE is BUSY vs 25% by chance, rank corr -0.02). Neither works alone: LIVE only -0.12, BUSY only -0.36,
+neither -1.77; BOTH +5.41 t (154 trades, se 2.5; halves +3.46 / +9.86) - an interaction found by looking.
+Pre-registered rule LIVE and BUSY (development cut-offs, absolute BUSY), exit at slow fair or 4 h, 2.32 t cost, run
+once on 2024-12-01..2025-12-16: ZERO trades. 2025's spread ATR median 5.04 t (development 6.37; 2024 already 4.8),
+never above 7.885 - the known risk of an absolute cut-off. Reported alongside (seen, so 2025 is now SPENT for any
+version of this rule): LIVE alone 167 trades, -2.11 t (t -2.28, hit 47%) vs +1.23 in development - the LIVE lead
+fails out of sample; all slow-gap signals 639, -1.67 t (t -3.83). A relative BUSY (spread ATR percentile within its
+own trailing year) can no longer be tested cleanly on 2025: its trades would be a subset of the LIVE trades already
+seen losing. Remaining clean data for spread work: none in the research file; forward / NinjaTrader only.
+
+## 2026-12-15 - spread with passive (limit) execution, 1-minute replay (spread_execution.py, pre-registered) - FAIL
+
+Baseline signals traded as the spread (hedge ~1 ZS : 0.97 ZM : 0.68 ZL contracts), stop / target 1.0 spread ATR on
+1-minute closes, no time limit, fees $2 / contract / side. MARKET round trip = crossing 2.10 t + fees 0.85 t = 2.95 t
+(the flat 2.32 t used before was light). PASSIVE N: limits at the start minute's open per leg, filled on a 1-tick
+trade-through, unfilled legs crossed after N minutes; none filled = no trade. Pass: per signal > 0 both halves, t >= 2.5.
+| | signals/wk | net/signal | t | hit | 2021-22 | 2023-Nov24 |
+|---|---|---|---|---|---|---|
+| CLOSE market | 5.5 | -1.92 | -7.1 | 55% | -1.37 | -2.45 |
+| CLOSE passive 5 / 15 min | 5.5 | -2.76 / -2.89 | -9.5 / -9.3 | 43-44% | | |
+| INTRABAR market | 9.3 | -1.81 | -8.7 | 56% | -1.00 | -2.64 |
+| INTRABAR passive 5 / 15 min | 9.3 | -2.38 / -2.57 | -10.5 / -10.9 | 45% | | |
+All FAIL. Passive is WORSE than market: at least one leg fills on ~100% of signals (0.3-0.5 legs chased), but a leg's
+limit fills only when that leg trades through it - when the spread moves against the position. Gross per trade falls
+from about +1.0 t (market) to about -1.1 t (passive): ~2 t of adverse selection, more than the crossing cost saved.
+Even with zero fees: market about -1.1, passive about -1.9. Intrabar triggers (median minute 9 of the bar, 1.7x the
+signals) are no better per signal.
+Around the trigger (gap in the signal's direction, mean): 15 min before 6.9 t, at the 15-min close 16.1, ONE minute
+later 12.8, then flat ~12.5 for 15 min, 9.6 at 30 min, 6.2 at 60 min. The gap builds ~9 t in the 15 minutes before the
+signal and a third of the peak is gone within one minute after it - most likely last-trade bounce across three legs at
+a selected extreme, not a capturable move. Conclusion: the spread on these signals does not survive realistic
+execution, passive or aggressive. Bean spread work stops here unless a genuinely different signal or real quote /
+fill data says otherwise.
+
+## 2026-12-15 - outright beans managed by the SPREAD (spread_exit_study.py, pre-registered, development) - FAIL
+
+Card entry; exits on the frozen-hedge spread P&L at 15-min closes: target +1.0 spread ATR (ATR) or the whole signal
+gap closed in prices (FAIR); spread stop 1.0 / 1.5 spread ATR; card's beans stop kept as backstop; no beans target.
+Pass: per-trade difference vs BASE > 0 both halves, t >= 2.5. 1,114 trades.
+| | net/trade | win | avg win / loss | worst | hold | Sharpe | max DD $ | vs BASE (t) |
+|---|---|---|---|---|---|---|---|---|
+| BASE (card) | +0.67 | 54% | +23.0 / -25.1 | -65 | 2.0 h | 0.41 | -6,368 | |
+| SPREAD-ATR 1.0 | +0.08 | 48% | +16.0 / -14.4 | -45 | 1.0 h | 0.07 | -5,577 | -0.59 (-0.9) |
+| SPREAD-ATR 1.5 | +0.78 | 49% | +18.3 / -16.2 | -46 | 1.25 h | 0.58 | -4,865 | +0.11 (0.2) |
+| SPREAD-FAIR 1.0 | +0.10 | 43% | +23.5 / -17.4 | -52 | 1.75 h | 0.05 | -7,093 | -0.57 (-0.8) |
+| SPREAD-FAIR 1.5 | +1.16 | 44% | +27.8 / -19.7 | -52 | 2.25 h | 0.62 | -5,454 | +0.49 (0.6) |
+All FAIL (no difference near significance; FAIR 1.5 halves +0.95 / +0.05). Descriptive: the 1.5 spread stop keeps the
+card's edge with smaller losses (ATR 1.5: avg loss -16 vs -25, worst -46 vs -65, max DD -4.9k vs -6.4k) - the same
+"same edge, less risk" pattern exit_study's GAP exit showed. Spread-stop exits are on average PROFITABLE for the beans
+(+1 to +8 t): when the spread widens against the trade, the products are usually moving, and beans often already in
+the trade's favour. The spread target exits average +10 to +26 t. Not a rule (not significant, development only);
+useful as a discretionary management cue.
+Same study, wrong end (Day % <= 20) LEFT OUT (931 trades, 4.56 a week; descriptive, the filter itself was found on
+development and did not hold out of sample): BASE +1.21 t (Sharpe 0.69, DD -6.1k, avg loss -25.3); SPREAD-ATR 1.5
++1.34 (Sharpe 0.90, DD -4.9k, avg loss -16.7, worst -46); SPREAD-FAIR 1.5 +1.93 (Sharpe 0.93, DD -4.3k, avg loss
+-20.2; vs BASE +0.72, t 0.81, halves +0.77 / +0.67 - consistent but far from significant); 1.0 stops still worse.
+Same picture, a little cleaner: the 1.5 spread stop keeps or adds edge with smaller losses and drawdown.

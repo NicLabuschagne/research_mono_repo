@@ -31,6 +31,8 @@ STOP (2026-12-14, the user's design): a time-of-day normalised hourly ATR (ticks
 """
 import sys
 
+from pathlib import Path
+
 from functools import lru_cache
 
 import numpy as np
@@ -40,10 +42,11 @@ from core_quant.config import ROOT
 from core_quant.terminal.cards import SignalCard, bucket
 from strategies.crush_strategy.data_ingest import build_bars
 
-from strategies.bean_divergence.fair_value import (TICK_CENTS, BeanConfig, ResearchConfig, adaptive_scale, crush_gap,
+from strategies.bean_divergence.fair_value import (LEGS, TICK_CENTS, BeanConfig, ResearchConfig, adaptive_scale, crush_gap,
                                                    crush_hedge, half_label, load, load_bars, session_label)
 
 TICK_USD = 12.5                                      # one ZS tick on one contract (5,000 bu x 0.25 c)
+NINJA_FILE = ROOT / "data" / "raw" / "ninja" / "beans_1min.csv"     # written live by ninja/BeanFeedExport.cs
 
 
 def find_triggers(z: np.ndarray, session_id: np.ndarray, level: float, rearm: float) -> list[tuple[int, int]]:
@@ -124,6 +127,34 @@ def adverse_until_fair_value(bars: pd.DataFrame, gap: np.ndarray, bar: int, side
     return worst, False, t - 1
 
 
+def day_position(bars: pd.DataFrame) -> np.ndarray:
+    """Per bar: where the close sits in the CBOT trading day's range so far (0 = at the low, 1 = at the high).
+    Day % on the card = this in the signal's direction (a short: as is; a long: 1 - it). Development look
+    (loss_themes.py, 2026-12-15): signals at the wrong end (Day % <= 20) lost -2.1 t per trade; a lead, not a filter."""
+    day = bars["trading_date"]
+    high = bars["ZS_adj_high"].groupby(day).cummax().values
+    low = bars["ZS_adj_low"].groupby(day).cummin().values
+    close = bars["ZS_adj_close"].values
+    return np.where(high > low, (close - low) / np.where(high > low, high - low, 1.0), 0.5)
+
+
+def gap_driver(close: np.ndarray, gap_ticks: np.ndarray, b: int, side: int, bars_back: int) -> str:
+    """What opened the gap over the last hour (bars_back bars) into bar b, by SHARE of the move (log returns).
+    side +1 = beans rich (short). beans_away = beans' return in the direction that opened the gap; crush_away = fair
+    value's return away from beans. "Crush" = the crush moved away MORE than beans did (beans may have moved a little
+    the same way, or back); "Beans" = beans did more of it; "-" = neither moved away. Chosen 2026-12-15 (share, 60 min:
+    the steadier definition across 30-60 min windows; development: crush-led and not at the wrong end +2.37 t per
+    trade, 1.7 a week, vs +0.51 for the rest). A lead, checked once on unused NinjaTrader data (crush_check.py)."""
+    if b < bars_back or np.isnan(gap_ticks[b]) or np.isnan(gap_ticks[b - bars_back]):
+        return "-"
+    fair = close - gap_ticks * TICK_CENTS
+    beans_away = side * np.log(close[b] / close[b - bars_back])
+    crush_away = -side * np.log(fair[b] / fair[b - bars_back])
+    if crush_away > 0 and crush_away > beans_away:
+        return "Crush"
+    return "Beans" if beans_away > 0 else "-"
+
+
 def trailing_percentile(values: pd.Series, window_bars: int) -> pd.Series:
     """0-100: share of the previous window_bars values (bar t itself excluded) that are smaller than the value at t."""
     rank = values.rolling(window_bars + 1, min_periods=window_bars // 2 + 1).rank(method="min")   # 1 = smallest
@@ -198,39 +229,85 @@ def event_stats(bars: pd.DataFrame, gap: pd.Series, events: list[tuple[int, int]
     return out
 
 
+def spread_atr_of(gap: pd.Series, hour_bars: int = 4) -> np.ndarray:
+    """The spread's risk unit in ZS ticks: the 1-hour range of the gap (this close and hour_bars before), trailing
+    28-day mean (spread_backtest, 2026-12-15). Known at each bar's close."""
+    hour_range = gap.rolling(hour_bars + 1).max() - gap.rolling(hour_bars + 1).min()
+    return hour_range.rolling("28D", min_periods=500).mean().values
+
+
+def frozen_spread(bars: pd.DataFrame, hedge: pd.DataFrame, entry_bar: int, side: int) -> np.ndarray:
+    """Spread P&L in ZS ticks at each close from entry_bar's open on: beans against meal + oil in the hedge known at
+    entry (FROZEN: fair value drifting is not P&L, only the legs' prices are). + = the mispricing corrected in prices.
+    side +1 = beans rich (short beans, long meal + oil)."""
+    e = entry_bar
+    bm, bo = hedge["beta_meal"].iloc[e], hedge["beta_oil"].iloc[e]
+    move = {leg: np.log(bars[f"{leg}_adj_close"].values[e:]) - np.log(bars[f"{leg}_adj_open"].values[e]) for leg in LEGS}
+    return -side * (move["ZS"] - bm * move["ZM"] - bo * move["ZL"]) * bars["ZS_adj_open"].values[e] / TICK_CENTS
+
+
 @lru_cache(maxsize=2)
-def latest_card_values(data_mtime: float) -> dict:
-    """The BASELINE card on the newest bar of the 1-minute ZS / ZM / ZL file (all of it: display only, no test).
+def latest_card_values(path: str, data_mtime: float) -> dict:
+    """The BASELINE card on the newest bar of a 1-minute ZS / ZM / ZL file (all of it: display only, no test).
     Cached per file version: the file only changes when new data is added."""
-    cfg = load()
-    r = cfg.research
-    bars = build_bars(ROOT / cfg.data_path, r.bar_minutes)
+    r = load().research
+    bars = build_bars(Path(path), r.bar_minutes)
     gap = crush_gap(bars, crush_hedge(bars, True, r.bar_minutes, r.kalman_drift_per_15_minutes))
     atr = next_hour_atr(bars, r)
-    card = card_context(bars, gap, atr, r).iloc[-1]
-    price = bars["ZS_adj_close"].iloc[-1]                  # ratio back-adjustment is anchored to the last bar: = actual
-    side = 1 if card["gap"] > 0 else -1                    # + = beans rich -> short: stop above, target below
-    target_ticks = round(r.target_atr_multiple * card["atr"])
-    return {"price": price, "gap_ticks": card["gap"], "atr": card["atr"], "need": card["entry_level"],
-            "pct_20d": card["pct_20d"], "pct_vol": card["pct_vol"], "stop_ticks": card["stop_ticks"],
-            "stop_price": price + side * card["stop_ticks"] * TICK_CENTS, "target_ticks": target_ticks,
-            "target_price": price - side * target_ticks * TICK_CENTS, "as_of": bars.index[-1]}
+    # the newest COMPLETE bar (it ends on the minute before a multiple of the bar size): a forming bar has no ATR slot.
+    # Need, ATR, percentiles, stop / target distances and the confirmed signal come from it.
+    done = ((bars.index + pd.Timedelta(minutes=1)).minute % r.bar_minutes == 0).nonzero()[0][-1]
+    card = card_context(bars, gap, atr, r).iloc[done]
+    # LIVE: the newest minute (the forming bar's close so far), priced with the hedge known after the last completed
+    # bar - the 1-minute gap of intrabar_study. Last / Model / Ticks / Day % / Driver move every minute.
+    live = len(bars) - 1
+    price = bars["ZS_adj_close"].iloc[live]                # ratio back-adjustment is anchored to the last bar: = actual
+    live_gap = gap.iloc[live]
+    side = 1 if live_gap > 0 else -1                       # + = beans rich -> short: stop above, target below
+    # max(9, round(1.0 ATR)) as tested (grid) and as the ledger trades it; NaN while the ATR warms up (~6 sessions)
+    target_ticks = np.maximum(np.round(r.target_atr_multiple * card["atr"]), r.min_gap_ticks)
+    position = day_position(bars)[live]
+    driver = gap_driver(bars["ZS_adj_close"].values, gap.values, live, side, 60 // r.bar_minutes)
+    spread_atr = spread_atr_of(gap, 60 // r.bar_minutes)[done]
+    return {"spread_atr": spread_atr, "day_pct": 100 * (position if side > 0 else 1 - position), "driver": driver,
+            "price": price, "gap_ticks": live_gap, "closed_gap_ticks": card["gap"], "atr": card["atr"],
+            "need": card["entry_level"], "pct_20d": card["pct_20d"], "pct_vol": card["pct_vol"],
+            "stop_ticks": card["stop_ticks"], "stop_price": price + side * card["stop_ticks"] * TICK_CENTS,
+            "target_ticks": target_ticks, "target_price": price - side * target_ticks * TICK_CENTS,
+            "as_of": bars.index[live]}
+
+
+MONITOR_SHARE = 0.75          # trader, 2026-12-15: amber MONITOR once the live gap is 75% of Need (no confirmed close)
+
+
+def card_signal(closed_gap: float, live_gap: float, need: float) -> str:
+    """SHORT / LONG only on a completed 15-min close >= Need (the tested signal); MONITOR while the live gap is at
+    least MONITOR_SHARE of Need but no close has confirmed it; otherwise flat."""
+    if abs(closed_gap) >= need:
+        return "SHORT" if closed_gap > 0 else "LONG"
+    return "MONITOR" if abs(live_gap) >= MONITOR_SHARE * need else "flat"
 
 
 def bean_cards() -> list[SignalCard]:
-    """Terminal producer: the bean crush fair value card (BASELINE 2026-12-14). Not live: LSE has no meal / oil, so it
-    reads the newest bar of the research file and says how old it is."""
-    cfg = load()
-    v = latest_card_values((ROOT / cfg.data_path).stat().st_mtime)
-    ratio = abs(v["gap_ticks"]) / v["need"]
-    signal = ("SHORT" if v["gap_ticks"] > 0 else "LONG") if ratio >= 1 else "flat"
+    """Terminal producer: the bean crush fair value card (BASELINE 2026-12-14). Live from the NinjaTrader export when
+    it exists (LSE has no meal / oil); otherwise the research file, whose old Timestamp shows red on the grid."""
+    path = NINJA_FILE if NINJA_FILE.exists() else ROOT / load().data_path
+    v = latest_card_values(str(path), path.stat().st_mtime)
+    signal = card_signal(v["closed_gap_ticks"], v["gap_ticks"], v["need"])
     return [SignalCard("Beans", "Crush Fair Value", "15m", v["price"], v["price"] - v["gap_ticks"] * TICK_CENTS,
                        v["gap_ticks"] * TICK_CENTS, TICK_CENTS, v["pct_20d"] / 100, signal, f"{v['as_of']:%Y-%m-%d %H:%M}",
-                       instrument="ZS front", note=f"STALE: research file ends {v['as_of']:%Y-%m-%d}; no live meal/oil",
-                       need_ticks=v["need"], vol_context=v["pct_vol"] / 100, stop_price=v["stop_price"],
+                       instrument="ZS front", note="NinjaTrader" if path == NINJA_FILE else "research file",
+                       need_ticks=v["need"], vol_context=v["pct_vol"] / 100, day_pct=v["day_pct"], driver=v["driver"],
+                       stop_price=v["stop_price"],
                        stop_ticks=v["stop_ticks"], target_price=v["target_price"], target_ticks=v["target_ticks"],
+                       spread_stop_ticks=1.5 * v["spread_atr"],
                        extra={"Rules": "entry max(9, 0.5 ATR) | stop max(14, 1.0 ATR) | target 1.0 ATR | no time stop",
-                              "Next-hour ATR": f"{v['atr']:.1f} ticks"})]
+                              "Next-hour ATR": f"{v['atr']:.1f} ticks",
+                              "Spread ATR": f"{v['spread_atr']:.1f} ticks (the gap's own hourly range)",
+                              "Spread-managed": (f"take profit when the spread has made +{abs(v['closed_gap_ticks']):.1f} t (this gap"
+                                                 if signal in ("SHORT", "LONG") else "on a signal: take profit when the spread has made back its gap")
+                                                + f" in prices; out if it is {1.5 * v['spread_atr']:.1f} t against; beans stop "
+                                                  f"stays; no beans target. Watch Spread P&L on the Trade Blotter"})]
 
 
 TARGETS = ["T1 FV at signal", "T2 80% to FV", "T3 max(9, 0.5 ATR)", "T4 live FV touch"]
@@ -272,6 +349,23 @@ if __name__ == "__main__":
     z = np.array([0.0, 2.0, 2.5, 1.0, 0.5, 1.8, -1.7, -2.0, 1.9, 1.9])
     sid = np.array([1, 1, 1, 1, 1, 1, 1, 1, 1, 2])
     assert find_triggers(z, sid, 1.645, 0.6745) == [(1, 1), (5, 1), (6, -1), (8, 1), (9, 1)]
+    # self-check of the driver (a short): fair value = close - gap x 0.25 c
+    flat, up = np.array([100.0, 0, 0, 0, 100.0]), np.array([100.0, 0, 0, 0, 101.0])
+    assert gap_driver(flat, np.array([0.0, 0, 0, 0, 12]), 4, 1, 4) == "Crush"        # beans flat, fair value -3 c
+    assert gap_driver(up, np.array([0.0, 0, 0, 0, 12]), 4, 1, 4) == "Crush"          # beans +1 c, fair value -2 c: crush did more
+    assert gap_driver(up, np.array([0.0, 0, 0, 0, 6]), 4, 1, 4) == "Beans"           # beans +1 c, fair value -0.5 c
+    assert gap_driver(flat, np.array([0.0, 0, 0, 0, 12]), 4, -1, 4) == "-"           # a long here: nothing moved its way
+    # self-check of the card signal: confirmed close wins; 75% live = MONITOR; below = flat
+    assert card_signal(12, 3, 10) == "SHORT" and card_signal(-10, 0, 10) == "LONG"
+    assert card_signal(5, -8, 10) == "MONITOR" and card_signal(5, 7, 10) == "flat"
+    # self-check of the frozen spread (a short): beans 1000 -> 999 c with meal / oil flat = +4 t; meal +1% with
+    # beta_meal 0.5 = +0.5% of 1000 c = +20 t more; the hedge at entry (row 0) is used, not the later row
+    toy = pd.DataFrame({f"{leg}_adj_{k}": v for leg, v in [("ZS", [1000.0, 999.0]), ("ZM", [300.0, 303.0]), ("ZL", [50.0, 50.0])]
+                        for k in ("open", "close")})
+    toy["ZS_adj_close"], toy["ZM_adj_close"] = [999.0, 999.0], [300.0, 303.0]
+    toy_hedge = pd.DataFrame({"beta_meal": [0.5, 9.0], "beta_oil": [0.3, 9.0]})
+    s = frozen_spread(toy, toy_hedge, 0, 1)
+    assert np.isclose(s[0], -np.log(0.999) * 4000) and np.isclose(s[1], s[0] + 0.5 * np.log(1.01) * 4000)
 
     cfg = load()
     if "stops" in sys.argv[1:]:

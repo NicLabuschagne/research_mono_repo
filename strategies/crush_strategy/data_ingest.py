@@ -40,9 +40,32 @@ SESSION_OPEN_TIME = {"evening": pd.Timedelta(hours=19), "day": pd.Timedelta(hour
 
 
 def load_minute_data(path: Path) -> pd.DataFrame:
-    """Keep only OHLCV columns for the three legs (index: UTC timestamps)."""
+    """Keep only OHLCV columns for the three legs (index: UTC timestamps of each minute's START).
+    A .csv is the NinjaTrader export (strategies/bean_divergence/ninja/BeanFeedExport.cs), same columns."""
     columns = [f"{leg}_{field}" for leg in LEGS for field in ["open", "high", "low", "close", "volume"]]
+    if Path(path).suffix == ".csv":
+        data = pd.read_csv(path, index_col="ts", usecols=["ts", *columns])
+        data.index = pd.to_datetime(data.index, utc=True).as_unit("ns")      # same unit as the parquet
+        data = data.dropna()                 # a line caught half-written while NinjaTrader flushes
+        return fill_quiet_minutes(data[~data.index.duplicated(keep="last")].sort_index()[columns])
     return pd.read_parquet(path, columns=columns)
+
+
+def fill_quiet_minutes(data: pd.DataFrame) -> pd.DataFrame:
+    """Inside a session, add the minutes where a leg did not trade (NinjaTrader only exports minutes where all three
+    traded; overnight meal / oil skip many), as flat bars at the last close with volume 0. Without them the 15-min bars
+    end at odd minutes and the time-of-day ATR cannot match them. Gaps over SESSION_BREAK_MINUTES stay: session breaks."""
+    actual = pd.Series(data.index, index=data.index)
+    grid = pd.date_range(data.index[0], data.index[-1], freq="1min")
+    before, after = actual.reindex(grid).ffill(), actual.reindex(grid).bfill()
+    full = data.reindex(grid[(after - before).values <= pd.Timedelta(minutes=SESSION_BREAK_MINUTES)])
+    for leg in LEGS:
+        full[f"{leg}_close"] = full[f"{leg}_close"].ffill()
+        for field in ["open", "high", "low"]:
+            full[f"{leg}_{field}"] = full[f"{leg}_{field}"].fillna(full[f"{leg}_close"])
+        full[f"{leg}_volume"] = full[f"{leg}_volume"].fillna(0.0)
+    full.index.name = data.index.name
+    return full
 
 
 def add_sessions(data: pd.DataFrame) -> pd.DataFrame:
@@ -155,6 +178,13 @@ def build_bars(raw_path: Path, bar_minutes: int = 5) -> pd.DataFrame:
 
 
 if __name__ == "__main__":
+    # self-check: minutes 2-3 are filled flat at minute 1's close; the 46-minute break before minute 50 is not
+    at = pd.to_datetime(["2026-12-15 14:00", "2026-12-15 14:01", "2026-12-15 14:04", "2026-12-15 14:50"], utc=True)
+    toy = pd.DataFrame({f"{leg}_{f}": [1.0, 2.0, 3.0, 4.0] for leg in LEGS for f in ["open", "high", "low", "close", "volume"]},
+                       index=at)
+    filled = fill_quiet_minutes(toy)
+    assert list(filled.index.minute) == [0, 1, 2, 3, 4, 50]
+    assert filled["ZS_open"].iloc[2] == 2.0 and filled["ZM_volume"].iloc[3] == 0.0 and filled["ZL_close"].iloc[4] == 3.0
     bars = build_bars(ROOT / "data" / "raw" / "latest_df_backup.parquet", bar_minutes=5)
     output = Path(__file__).parent / "output"
     output.mkdir(exist_ok=True)
