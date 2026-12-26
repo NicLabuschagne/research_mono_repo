@@ -57,4 +57,5 @@ python -m strategies.my_idea.holdout                    # once, after the gates 
 | Strategy | Idea | Status |
 |---|---|---|
 | [`crush_strategy`](strategies/crush_strategy/output/README.md) | Overnight reversion of the soybean crush residual (ZS vs ZM/ZL), Kalman hedge | Recalibrated Oct 2026 (session-close exit, 3 h entry cutoff): passes all 4 gates (dev Sharpe 2.90, walk-forward OOS 2.53); holdout Sharpe 1.33 is a contaminated check (period seen before); needs post-2025 data |
-| [`wheat_microstructure`](strategies/wheat_microstructure/README.md) | Order flow in ZW tick data | In progress: data checks |
+| [`wheat_corn_lag`](strategies/wheat_corn_lag/README.md) | Wheat outright fades its gap to a Kalman fair value on corn (15-min indices) | Rule locked Nov 2026 (walk-forward OOS 2021-2025: +2.18 c/trade, t 5.6); holdouts A and B spent; forward (paper) tracking live |
+| [`dce_curve_structure`](strategies/dce_curve_structure/README.md) | DCE curve as a blueprint for CBOT: front-month strength vs the 3-month spread predicts the front month (beans, meal, oil) | In development |
