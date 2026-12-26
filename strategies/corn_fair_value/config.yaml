@@ -1,0 +1,23 @@
+# Corn fair value from wheat and soybeans. Every number the research uses lives here.
+# Data: the wheat-corn loader (strategies/wheat_corn_lag/config.yaml: files, roll windows, soybean file).
+
+split:
+  development_start: 2020-07-01 00:00:00     # soybeans (crush build) start here
+  holdout_start: 2025-01-01 00:00:00         # chosen 2026-12-01; sealed until validation passes every gate
+  holdout_end: 2025-12-17 00:00:00           # soybeans end 2025-12-16
+  # caveat: corn_reverse.py (2026-12-01) already showed corn-from-WHEAT IC by year incl. 2025 (0.07 at 71 bars)
+
+strategy:
+  cost_ticks: 1.4           # stress, keep out of the grid
+
+validation:                 # filled in at step 4 (entry triggers)
+  n_folds: 6
+  periods_per_year: 252
+  grid: {}
+  heatmaps: []
+
+gates:
+  min_mean_sharpe: 0.5
+  min_pct_folds_positive: 0.6
+  min_trades: 100
+  min_wf_oos_sharpe: 0.3

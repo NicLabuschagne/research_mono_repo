@@ -74,7 +74,10 @@ def update_leg(client, symbol: str, locked_file: str, live_file: str, bar_minute
 
     merged = pd.concat([stored[["time"] + PRICE_COLUMNS], new]).drop_duplicates("time", keep="last")
     merged = merged.sort_values("time").reset_index(drop=True)
-    merged.to_parquet(live_path)
+    # write a temp file then swap it in: a crash mid-save (seen 2026-12-15, CORN file left as zeros) keeps the old file
+    temp_path = live_path.with_suffix(".tmp")
+    merged.to_parquet(temp_path)
+    os.replace(temp_path, live_path)
     print(f"{symbol}: {live_file} now ends {merged['time'].max()} (+{len(merged) - len(stored)} bars)")
     return merged
 

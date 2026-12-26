@@ -30,6 +30,8 @@ from core_quant.terminal.cards import SignalCard, bucket, risk_metrics
 from strategies.wheat_corn_lag.live import engine
 
 POLL_MINUTES = 5
+FAST_SECONDS = 60                                  # cards built from local files only (no market-data fetch)
+BAR_MINUTES, BAR_SETTLE_SECONDS = 15, 30           # fetch again this long after every 15-min close (LSE has the bar)
 STALE_MINUTES = 30                                 # a Timestamp this many TRADING minutes old is shown red
 # grid look (Deephaven-like): charcoal panels, grey headers, white numbers, green / red only where it means something
 GREEN, RED, WARN, MUTED = "#9fde6f", "#f95d84", "#fcd65c", "#929192"
@@ -55,6 +57,19 @@ def producers() -> list:
     from strategies.bean_divergence.triggers import bean_cards
     from strategies.wheat_corn_lag.live.cards import wheat_cards
     return [wheat_cards, bean_cards, curve_placeholders]
+
+
+def bar_closed_since(last_fetch: pd.Timestamp, now: pd.Timestamp) -> bool:
+    """True when a 15-min bar closed (plus BAR_SETTLE_SECONDS) after the last fetch started."""
+    settled = (now - pd.Timedelta(seconds=BAR_SETTLE_SECONDS)).floor(f"{BAR_MINUTES}min") + pd.Timedelta(seconds=BAR_SETTLE_SECONDS)
+    return last_fetch < settled <= now
+
+
+def fast_producers() -> list:
+    """Card producers cheap enough to re-run every FAST_SECONDS: they read local files only (beans: the NinjaTrader
+    export, ~1 s). Wheat stays on the POLL_MINUTES cycle (it fetches from LSE)."""
+    from strategies.bean_divergence.triggers import bean_cards
+    return [bean_cards]
 
 
 def detail_producers() -> list:
@@ -243,6 +258,11 @@ class Terminal(App):
         self.charts: list[str] = []
         self.polling = False
         self.last_poll_error: str | None = None
+        self.last_fetch = pd.Timestamp.now(tz="UTC")
+        self.card_sets: dict[str, list] = {}           # producer name -> its cards (kept in first-load order)
+        self.card_errors: dict[str, str] = {}
+        self.details: list = []
+        self.detail_errors: list[str] = []
 
     def compose(self) -> ComposeResult:
         yield Static("Loading signals ...", id="status")
@@ -269,10 +289,24 @@ class Terminal(App):
         self.theme = GRID.name
         self.action_refresh()
         self.set_interval(POLL_MINUTES * 60, self.action_refresh)
+        self.set_interval(FAST_SECONDS, self.quick_refresh)
+
+    def quick_refresh(self) -> None:
+        """Every FAST_SECONDS: a full fetch if a 15-min bar has closed since the last one (wheat then lags the close by
+        about a minute, not up to POLL_MINUTES + 15); otherwise re-run the fast card producers only."""
+        if bar_closed_since(self.last_fetch, pd.Timestamp.now(tz="UTC")):
+            self.action_refresh()
+        elif self.card_sets and not self.polling:
+            self.run_worker(self.quick, thread=True, exclusive=True, group="quick")
+
+    def quick(self) -> None:
+        self.collect(fast_producers())
+        self.call_from_thread(self.show, *self.current(), None)
 
     def action_refresh(self) -> None:
         if not self.polling:
             self.polling = True
+            self.last_fetch = pd.Timestamp.now(tz="UTC")
             self.query_one("#status", Static).update(f"[{WARN}]● UPDATING[/]  LSE market data")
             self.run_worker(self.poll, thread=True, exclusive=True)
 
@@ -290,18 +324,35 @@ class Terminal(App):
         self.load()
 
     def load(self) -> None:
-        cards, details, errors = [], [], []
-        for produce, into in [(p, cards) for p in producers()] + [(p, details) for p in detail_producers()]:
+        self.collect(producers())
+        details, self.detail_errors = [], []
+        for produce in detail_producers():
             try:
-                into += produce()
+                details += produce()
             except Exception as error:                  # one broken strategy must not blank the screen
-                errors.append(f"{produce.__name__}: {error}")
-        self.call_from_thread(self.show, cards, errors, details)
+                self.detail_errors.append(f"{produce.__name__}: {error}")
+        self.details = details
+        self.call_from_thread(self.show, *self.current(), details)
+
+    def collect(self, card_producers: list) -> None:
+        """Run card producers, keeping each one's latest cards (or its error) under its name."""
+        for produce in card_producers:
+            name = produce.__name__
+            try:
+                self.card_sets[name] = produce()
+                self.card_errors.pop(name, None)
+            except Exception as error:                  # one broken strategy must not blank the screen
+                self.card_errors[name] = f"{name}: {error}"
+
+    def current(self) -> tuple[list, list]:
+        cards = [card for group in self.card_sets.values() for card in group]
+        return cards, list(self.card_errors.values()) + self.detail_errors
 
     async def show(self, cards: list[SignalCard], errors: list[str], details: list | None = None) -> None:
-        await self.show_details(details or [])
-        await self.query_one("#notes_md", Markdown).update(notes_text())
-        self.show_log()
+        if details is not None:                         # None = a quick card refresh: leave the other tabs alone
+            await self.show_details(details)
+            await self.query_one("#notes_md", Markdown).update(notes_text())
+            self.show_log()
         now = pd.Timestamp.now(tz="UTC")
         problems = f"   [{RED}]{' · '.join(errors)}[/]" if errors else ""
         if self.polling:
@@ -309,7 +360,7 @@ class Terminal(App):
         elif self.last_poll_error:
             status = f"[{RED}]● DATA ERROR: {self.last_poll_error}[/]"
         else:
-            status = f"[{GREEN}]●[/] [{MUTED}]live · every {POLL_MINUTES} min[/]"
+            status = f"[{GREEN}]●[/] [{MUTED}]live · beans every {FAST_SECONDS // 60} min, data every {POLL_MINUTES} min[/]"
         self.query_one("#status", Static).update(f"[b {TEXT}]Commodity RV Monitor[/]   {status}   [{MUTED}]{len(cards)} signals · updated {now:%H:%M} UTC[/]{problems}")
         by_market, by_strategy = defaultdict(list), defaultdict(list)
         for card in cards:
@@ -434,6 +485,10 @@ class Terminal(App):
 if __name__ == "__main__":
     # self-check of the stale rule (Chicago times): open minutes count, breaks / nights / weekends do not
     ct = lambda text: pd.Timestamp(text, tz="America/Chicago").tz_convert("UTC")
+    # self-check of the bar-close fetch: fetched 15:14:42, the 15:15 bar settles 15:15:30 -> fetch at 15:15:42, not before
+    u = lambda text: pd.Timestamp(f"2026-12-15 {text}", tz="UTC")
+    assert not bar_closed_since(u("15:14:42"), u("15:15:20")) and bar_closed_since(u("15:14:42"), u("15:15:42"))
+    assert not bar_closed_since(u("15:15:42"), u("15:16:42"))                    # already fetched after that close
     assert not is_stale(ct("2026-12-15 10:00"), ct("2026-12-15 10:25")) and is_stale(ct("2026-12-15 10:00"), ct("2026-12-15 10:35"))
     assert not is_stale(ct("2026-12-15 13:19"), ct("2026-12-15 18:59")) and is_stale(ct("2026-12-15 13:19"), ct("2026-12-15 19:45"))
     assert not is_stale(ct("2026-12-18 13:19"), ct("2026-12-20 18:00")) and is_stale(ct("2026-12-18 13:19"), ct("2026-12-20 19:40"))

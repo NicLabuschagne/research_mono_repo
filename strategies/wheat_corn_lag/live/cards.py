@@ -80,6 +80,10 @@ def anchored_signal_word(a: dict) -> str:
     if a["tradable"] and a["z"] is not None and abs(a["z"]) >= a["entry_z"]:
         return "LONG" if a["z"] > 0 else "SHORT"                # z + = wheat cheap -> long
     no_signal = "flat" if a["tradable"] and a["z"] is not None else "not tradable"
+    # a close already through fair value: the rule sells at the next bar's open, before the ledger can book it
+    exiting = [p["side"] for p in a["positions"] if p.get("status") == "exit at next open"]
+    if exiting:
+        return holding_word(exiting, no_signal).replace("holding", "EXIT", 1) + " at open"
     return holding_word([p["side"] for p in a["positions"]], no_signal)
 
 
